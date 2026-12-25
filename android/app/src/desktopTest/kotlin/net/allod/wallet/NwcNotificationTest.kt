@@ -14,6 +14,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
+import org.json.JSONArray
 import org.json.JSONObject
 import rust.nostr.sdk.Client
 import rust.nostr.sdk.ClientBuilder
@@ -120,4 +121,57 @@ class NwcNotificationTest {
         client.close()
         relay.shutdown()
     }
+
+    /** Transactions come in pages of a size only the wallet knows: zaps and long invoices make big ones. */
+    private fun listsTransactionsOf(rowBytes: Int, count: Int, limit: Int, asks: Int) = runBlocking {
+        val relay = relay()
+        val wallet = connected(walletKeys)
+        val asked = Channel<Pair<Int, Int>>(Channel.UNLIMITED)
+        val scope = CoroutineScope(Dispatchers.IO)
+        wallet.subscribe(Filter().kind(Kind(23194u)).pubkey(walletKeys.publicKey()))
+        scope.launch {
+            wallet.handleNotifications(object : HandleNotification {
+                override suspend fun handle(relayUrl: RelayUrl, subscriptionId: String, event: Event) {
+                    val params = JSONObject(NostrSigner.keys(walletKeys).nip44Decrypt(appKeys.publicKey(), event.content())).getJSONObject("params")
+                    val from = params.getInt("offset")
+                    val size = params.getInt("limit")
+                    asked.send(from to size)
+                    val rows = (from until minOf(count, from + size)).map { JSONObject().put("transaction_id", "$it").put("invoice", "x".repeat(rowBytes)) }
+                    val body = JSONObject().put("result_type", "list_transactions")
+                        .put("result", JSONObject().put("transactions", JSONArray(rows)).put("total_count", count))
+                    // Allod's own library encrypts any length; this one stops at 64 KB, so what it
+                    // cannot make is sent as what the app cannot read.
+                    val answer = runCatching { event(23195, walletKeys, body, Tag.event(event.id())) }.getOrElse {
+                        EventBuilder(Kind(23195u), "A".repeat(100_000))
+                            .tags(listOf(Tag.publicKey(appKeys.publicKey()), Tag.event(event.id())))
+                            .signWithKeys(walletKeys)
+                    }
+                    wallet.sendEvent(answer)
+                }
+
+                override suspend fun handleMsg(relayUrl: RelayUrl, msg: RelayMessage) {}
+            })
+        }
+        val client = NwcClient(NwcUri(walletKeys.publicKey().toHex(), listOf(url), appKeys.secretKey().toHex()))
+        client.connect()
+        delay(300)
+        val page = withTimeout(20_000) { client.listTransactions(limit, 0) }
+        val ids = page.getJSONArray("transactions").let { a -> (0 until a.length()).map { a.getJSONObject(it).getString("transaction_id") } }
+        assertEquals((0 until minOf(count, limit)).map { "$it" }, ids)
+        assertEquals(count, page.getInt("total_count"))
+        assertEquals(asks, generateSequence { asked.tryReceive().getOrNull() }.count())
+        scope.cancel()
+        client.close()
+        relay.shutdown()
+    }
+
+    @Test
+    fun aSmallPageArrives() = listsTransactionsOf(rowBytes = 500, count = 40, limit = 25, asks = 1)
+
+    @Test
+    fun aPageOfFiftyKilobytesArrives() = listsTransactionsOf(rowBytes = 2_000, count = 40, limit = 25, asks = 1)
+
+    /** Beyond 64 KB the answer cannot be decrypted here: the page is asked for in parts. */
+    @Test
+    fun aPageTooLargeToDecryptIsAskedForInParts() = listsTransactionsOf(rowBytes = 6_000, count = 40, limit = 25, asks = 7)
 }
