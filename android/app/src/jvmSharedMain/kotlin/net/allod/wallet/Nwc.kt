@@ -69,11 +69,14 @@ data class Budget(val usedMsat: Long, val totalMsat: Long, val renewsAt: Long?, 
     val usedSats get() = usedMsat / 1000
 }
 
-/** An error the wallet service returned (NIP-47 `error`), or `RELAY` / `TIMEOUT` from this client. */
+/** An error the wallet service returned (NIP-47 `error`), or `RELAY` / `TIMEOUT` / [UNREADABLE] from this client. */
 class NwcException(val code: String, val said: String) : Exception("$code: $said") {
-    /** No answer in time: the request may still have been carried out. */
-    val outcomeUnknown get() = code == "TIMEOUT" || message.orEmpty().contains("timed out")
+    /** No answer in time, or none that says anything: the request may still have been carried out. */
+    val outcomeUnknown get() = code == "TIMEOUT" || code == UNREADABLE || message.orEmpty().contains("timed out")
 }
+
+/** The wallet answered with something this app cannot decrypt: most likely more than NIP-44's 64 KB. */
+const val UNREADABLE = "UNREADABLE"
 
 /**
  * Minimal NIP-47 client: NIP-44 encrypted requests (kind 23194), responses (kind 23195) and
@@ -141,6 +144,13 @@ class NwcClient(val uri: NwcUri) {
         val waiter = pending[requestId] ?: return
         runCatching { JSONObject(signer.nip44Decrypt(wallet, event.content())) }
             .onSuccess { waiter.complete(it) }
+            .onFailure {
+                // Say so now instead of letting the request time out. Only the wallet's word counts:
+                // a relay could send anything.
+                if (event.author().toHex() == wallet.toHex()) {
+                    waiter.completeExceptionally(NwcException(UNREADABLE, "the wallet's answer could not be read (${event.content().length} characters)"))
+                }
+            }
     }
 
     private suspend fun onNotice(event: Event) {
@@ -306,15 +316,30 @@ class NwcClient(val uri: NwcUri) {
         )
     }
 
-    /** One page of transactions, newest first. */
-    suspend fun listTransactions(limit: Int, offset: Int, from: Long? = null, type: String? = null): JSONObject =
-        request(
-            "list_transactions",
-            JSONObject().put("limit", limit).put("offset", offset).apply {
-                from?.let { put("from", it) }
-                type?.let { put("type", it) }
-            },
-        )
+    /**
+     * One page of transactions, newest first. A page can be too large to read (long BOLT12
+     * invoices, zaps, proofs: several KB each): it is then asked for in two halves, and so on.
+     */
+    suspend fun listTransactions(limit: Int, offset: Int, from: Long? = null, type: String? = null): JSONObject {
+        try {
+            return request(
+                "list_transactions",
+                JSONObject().put("limit", limit).put("offset", offset).apply {
+                    from?.let { put("from", it) }
+                    type?.let { put("type", it) }
+                },
+            )
+        } catch (e: NwcException) {
+            if (e.code != UNREADABLE || limit < 2) throw e
+        }
+        val half = limit / 2
+        val page = listTransactions(half, offset, from, type)
+        val rows = page.optJSONArray("transactions") ?: return page
+        if (rows.length() < half) return page
+        val rest = listTransactions(limit - half, offset + half, from, type).optJSONArray("transactions") ?: return page
+        for (i in 0 until rest.length()) rows.put(rest.get(i))
+        return page
+    }
 
     /** Registers a Web Push / UnifiedPush endpoint (proposed NWC push extension). */
     suspend fun registerPush(endpoint: String, p256dh: String, auth: String, deviceName: String): JSONObject =

@@ -37,4 +37,23 @@ class TransactionsTest {
         assertEquals(2, rows.size)
         assertEquals(rows.size, rows.map { it.key }.toSet().size)
     }
+
+    private fun rows(vararg ids: String) = ids.map { tx(id = it) }
+
+    @Test
+    fun aNewPaymentPushesNoOldOneOutOfTheList() {
+        val list = refreshed(old = rows("c", "b", "a"), first = rows("d", "c"))
+        assertEquals(listOf("d", "c", "b", "a"), list.map { it.key })
+    }
+
+    @Test
+    fun aPaymentTheWalletNoLongerListsGoes() {
+        val list = refreshed(old = rows("d", "gone", "c", "b"), first = rows("d", "c"))
+        assertEquals(listOf("d", "c", "b"), list.map { it.key })
+    }
+
+    @Test
+    fun moreNewPaymentsThanAPageLeaveNoGap() {
+        assertEquals(listOf("z", "y"), refreshed(old = rows("b", "a"), first = rows("z", "y")).map { it.key })
+    }
 }

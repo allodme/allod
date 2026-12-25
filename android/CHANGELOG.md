@@ -15,6 +15,7 @@ The app shows the notes as plain text: short one-line bullets, no headings.
 - Fix: a long balance is no longer cut off
 - Fix: rotating the phone no longer sends you Home
 - Fix: Back cannot leave a payment halfway
+- Fix: Transactions shows new payments again when entries are large, and pulling down always reloads
 - Fix: Transactions no longer errors on a repeated entry
 - Fix: sheets and dialogs stay hidden while the app is locked
 - Fix: "Download and install" reacts at once, and only once

@@ -40,13 +40,20 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.launch
 import net.allod.wallet.Fiat
 import net.allod.wallet.Wallets
 import net.allod.wallet.pay.cleanText
 import org.json.JSONObject
 
-private const val PAGE = 25
+/** Rows asked for at once. A row can be several KB, and many relays refuse events above 64 KB. */
+private const val PAGE = 10
+
+/** Rows kept on disk for the next start. */
+private const val KEPT = 25
 
 /** One NIP-47 transaction, as `list_transactions` returns it. */
 class Tx(val json: JSONObject) {
@@ -89,6 +96,17 @@ internal fun withoutRepeats(kept: List<Tx>, rows: List<Tx>): List<Tx> {
 }
 
 /**
+ * The list after its newest page was fetched again: `first`, then what `old` had below it, so the
+ * place in the list stays. When nothing of `old` is in `first`, more came in than one page holds:
+ * the rest is loaded again while scrolling, rather than leaving a gap.
+ */
+internal fun refreshed(old: List<Tx>, first: List<Tx>): List<Tx> {
+    val keys = first.mapTo(HashSet()) { it.key }
+    val last = old.indexOfLast { it.key in keys }
+    return if (last < 0) first else first + withoutRepeats(first, old.drop(last + 1))
+}
+
+/**
  * What was loaded of each wallet's transactions while the app runs, so that coming back from one
  * transaction's details finds the list (and the place in it) as it was left.
  */
@@ -111,32 +129,49 @@ fun TransactionsScreen(nav: Nav) {
     var refreshing by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     val listState = rememberLazyListState()
+    val running = remember { arrayOfNulls<Job>(1) }
 
-    suspend fun load(reset: Boolean) {
-        if (loading) return
+    suspend fun fetch(reset: Boolean) {
         loading = true
         error = null
         try {
             val page = Wallets.tracked(wallet.id) { Wallets.client(wallet.id)!!.listTransactions(PAGE, if (reset) 0 else txs.size) }
             val arr = page.optJSONArray("transactions")
             val rows = (0 until (arr?.length() ?: 0)).map { Tx(arr!!.getJSONObject(it)) }
+            val before = txs.size
             if (reset) {
-                // The first page is new; what was loaded beyond it stays, so the place in the list does too.
                 val first = withoutRepeats(emptyList(), rows)
-                val rest = if (first.size >= PAGE) withoutRepeats(first, txs.drop(PAGE)) else emptyList()
+                val all = if (rows.size >= PAGE) refreshed(txs.toList(), first) else first
                 txs.clear()
-                txs.addAll(first)
-                txs.addAll(rest)
-                Wallets.cacheTxs(wallet.id, rows.map { it.json })
+                txs.addAll(all)
+                Wallets.cacheTxs(wallet.id, all.take(KEPT).map { it.json })
             } else {
                 txs.addAll(withoutRepeats(txs, rows))
             }
             loadedTxs[wallet.id] = txs.toList()
-            total = if (page.has("total_count")) page.optInt("total_count") else if (rows.size < PAGE) txs.size else null
+            total = when {
+                // Nothing new further down, whatever the count says: do not keep asking.
+                rows.isEmpty() || (!reset && txs.size == before) -> txs.size
+                page.has("total_count") -> page.optInt("total_count")
+                rows.size < PAGE -> txs.size
+                else -> null
+            }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             error = e.message
+        } finally {
+            loading = false
         }
-        loading = false
+    }
+
+    /** Loads the newest page (`reset`), in place of a load still waiting for its answer, or the next one. */
+    suspend fun load(reset: Boolean) {
+        while (running[0]?.isActive == true) {
+            if (!reset) return
+            running[0]?.cancelAndJoin()
+        }
+        scope.launch { fetch(reset) }.also { running[0] = it }.join()
     }
 
     val online = rememberOnline()
@@ -144,10 +179,13 @@ fun TransactionsScreen(nav: Nav) {
         load(true)
         Wallets.paymentEvents.collect { if (it == wallet.id) load(true) }
     }
-    val nearEnd by remember {
+    val nearEnd by remember(activeId) {
         derivedStateOf { (listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0) >= txs.size - 5 }
     }
-    LaunchedEffect(nearEnd, txs.size) {
+    // Also once a load is done: one page may not fill the screen. Not after an error, which would
+    // ask again and again; scrolling back to the end does.
+    val ready = !loading && error == null
+    LaunchedEffect(nearEnd, txs.size, ready) {
         if (nearEnd && txs.isNotEmpty() && (total == null || txs.size < total!!)) load(false)
     }
 
