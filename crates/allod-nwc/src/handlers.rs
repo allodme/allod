@@ -18,6 +18,11 @@ pub const PAY_WAIT: Duration = Duration::from_secs(60);
 /// End-to-end cap for each invoice, including wallet submission and final-state waiting.
 pub const PAY_EXECUTION_TIMEOUT: Duration = Duration::from_secs(120);
 const MULTI_PAY_CONCURRENCY: usize = 2;
+/// The most bytes of JSON a `list_transactions` page may take. Padded and in base64 that is
+/// an event of 55 KB (the next step of NIP-44's padding passes 64 KB, where many relays stop),
+/// and well within the 65,535 bytes that clients without NIP-44's longer format can decrypt.
+/// Above either limit a client never sees an answer.
+const MAX_PAGE_BYTES: usize = 40_000;
 
 /// NIP-47 transaction object plus the NWC-09 fields `transaction_id` and `payment_type`.
 pub fn tx_json(tx: &Tx) -> Value {
@@ -384,6 +389,31 @@ fn hex32(s: &str, what: &str) -> Result<String, NwcError> {
     }
 }
 
+/// Makes a page of transactions one a client can receive and decrypt. A large page first loses
+/// the `details` that repeat the row's own fields (the invoice, mostly). One still too large
+/// ends early, with at least one row: `total_count` tells the client that more follow.
+fn fit_page(mut rows: Vec<Value>) -> Vec<Value> {
+    // Each row and the comma after it.
+    let size = |row: &Value| row.to_string().len() + 1;
+    if rows.iter().map(size).sum::<usize>() > MAX_PAGE_BYTES {
+        for row in rows.iter_mut().filter_map(Value::as_object_mut) {
+            let Some(Value::Object(mut details)) = row.remove("details") else { continue };
+            details.retain(|k, v| row.get(k) != Some(&*v));
+            row.insert("details".into(), Value::Object(details));
+        }
+    }
+    let mut total = 0;
+    let fitting = rows
+        .iter()
+        .take_while(|row| {
+            total += size(row);
+            total <= MAX_PAGE_BYTES
+        })
+        .count();
+    rows.truncate(fitting.max(1));
+    rows
+}
+
 pub async fn list_transactions(app: &App, wallet: &Wallet, params: &Value) -> HandlerResult {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -403,9 +433,8 @@ pub async fn list_transactions(app: &App, wallet: &Wallet, params: &Value) -> Ha
     };
     let (rows, total) =
         wallet.list_for_app(app.id, app.visibility(), &q).await.map_err(nwc_error_from)?;
-    Ok(
-        json!({"transactions": rows.iter().map(payment_record).collect::<Vec<_>>(), "total_count": total}),
-    )
+    let page = fit_page(rows.iter().map(payment_record).collect());
+    Ok(json!({"transactions": page, "total_count": total}))
 }
 
 pub async fn lookup_payment(app: &App, wallet: &Wallet, params: &Value) -> HandlerResult {
@@ -779,5 +808,42 @@ mod tests {
             assert!(metadata(&json!({"metadata": {(key): 1}})).is_err(), "{key}");
         }
         assert!(metadata(&json!({})).unwrap().is_none());
+    }
+
+    /// `n` rows with an invoice of `invoice` bytes, as `payment_record` repeats it in `details`.
+    fn page(n: usize, invoice: usize) -> Vec<Value> {
+        let invoice = "x".repeat(invoice);
+        (0..n)
+            .map(|i| {
+                json!({"transaction_id": i, "invoice": invoice, "details": {"invoice": invoice, "offer_id": "o"}})
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_small_page_is_left_as_it_is() {
+        assert_eq!(fit_page(page(10, 1_000)), page(10, 1_000));
+        assert!(fit_page(vec![]).is_empty());
+    }
+
+    #[test]
+    fn a_large_page_says_nothing_twice_but_keeps_every_row() {
+        let rows = fit_page(page(25, 1_400));
+        assert_eq!(rows.len(), 25);
+        assert!(rows.iter().all(|r| r["invoice"].as_str().unwrap().len() == 1_400));
+        assert!(rows.iter().all(|r| r["details"] == json!({"offer_id": "o"})));
+    }
+
+    #[test]
+    fn a_page_too_large_to_deliver_ends_early() {
+        let rows = fit_page(page(100, 3_000));
+        assert!(Value::from(rows.clone()).to_string().len() <= MAX_PAGE_BYTES + 2);
+        assert_eq!(rows.len(), 13);
+        assert_eq!(rows[12]["transaction_id"], 12, "the newest rows stay, in order");
+        assert_eq!(
+            fit_page(page(3, 80_000)).len(),
+            1,
+            "never an empty page: it would look like the end"
+        );
     }
 }
