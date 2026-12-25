@@ -2952,6 +2952,72 @@ async fn offers_through_a_departed_peer_are_replaced() {
     assert_eq!(t.svc.retire_unreachable_offers().await, 0);
 }
 
+/// LDK names an offer's way in by a public channel of the peer when it knows one. Such an
+/// offer stays while the channel leads to a lasting peer, and is replaced once the channel
+/// has been gone from the network graph for a while.
+#[tokio::test]
+async fn offers_through_a_closed_channel_are_replaced() {
+    let lsp_id = format!("02{}", "ab".repeat(32));
+    let far_id = format!("03{}", "cd".repeat(32));
+    let cfg = DomainConfig {
+        env_lsps2: Some(format!("{lsp_id}@203.0.113.9:9735")),
+        ..Default::default()
+    };
+    let t = harness(cfg, async |_: &Db, _: &SecretStore, _: &Arc<AppService>| {}).await;
+    allod_ln::LightningBackend::connect_peer(&*t.node, &lsp_id, "203.0.113.9:9735", false)
+        .await
+        .unwrap();
+    let offer = |scid: u64, node_two: bool| {
+        *t.node.offer_intro_channel.lock().unwrap() =
+            Some(allod_ln::types::IntroChannel { scid, node_two });
+        crate::public_name::name_offer(
+            &t.wallet,
+            None,
+            "satoshi@example.com",
+            "₿satoshi@example.com".into(),
+        )
+    };
+    let state = async |id: &str| {
+        let rows = t.wallet.offers(None).await.unwrap();
+        rows.iter().find(|o| o.offer_id == id).unwrap().state.clone()
+    };
+    let ends = (lsp_id.clone(), far_id.clone());
+    let gone_for = |secs: i64| {
+        t.svc.channel_missing.lock().unwrap().values_mut().for_each(|since| *since -= secs);
+    };
+
+    // An empty graph says nothing about the channel.
+    let first = offer(1, false).await.unwrap();
+    assert_eq!(t.svc.retire_unreachable_offers().await, 0);
+    assert!(t.svc.channel_missing.lock().unwrap().is_empty());
+    // The channel leads to the LSP.
+    t.node.graph.lock().unwrap().extend([(1, ends.clone()), (2, ends.clone())]);
+    assert_eq!(t.svc.retire_unreachable_offers().await, 0);
+
+    // It leaves the graph: kept for a while, and forgotten when it comes back.
+    t.node.graph.lock().unwrap().remove(&1);
+    assert_eq!(t.svc.retire_unreachable_offers().await, 0);
+    gone_for(sync::CHANNEL_GONE_SECS / 2);
+    t.node.graph.lock().unwrap().insert(1, ends.clone());
+    assert_eq!(t.svc.retire_unreachable_offers().await, 0);
+    t.node.graph.lock().unwrap().remove(&1);
+    assert_eq!(t.svc.retire_unreachable_offers().await, 0);
+    gone_for(sync::CHANNEL_GONE_SECS / 2);
+    assert_eq!(t.svc.retire_unreachable_offers().await, 0);
+    assert_eq!(state(&first.offer_id).await, "active");
+    gone_for(sync::CHANNEL_GONE_SECS);
+    assert_eq!(t.svc.retire_unreachable_offers().await, 1);
+    assert_eq!(state(&first.offer_id).await, "disabled");
+
+    // The other end of a channel is a node that is no peer: replaced at once.
+    let far = offer(2, true).await.unwrap();
+    assert_eq!(t.svc.retire_unreachable_offers().await, 1);
+    assert_eq!(state(&far.offer_id).await, "disabled");
+    let new = offer(2, false).await.unwrap();
+    assert_eq!(t.svc.retire_unreachable_offers().await, 0);
+    assert_eq!(state(&new.offer_id).await, "active");
+}
+
 /// Automatic channels (SPEC §7.4): on by default with a 5% / 10,000-sat limit; the owner's
 /// limit reaches the wallet's policy, and the cap in sats reaches ldk-server too.
 #[tokio::test]
@@ -3226,6 +3292,18 @@ async fn live_addresses_are_verified_ones_of_the_right_wallet() {
         ]
     );
     assert_eq!(t.svc.lud16_of(None).await.as_deref(), Some("sats@pay.example.com"));
+    // Records that fail DNSSEC: payers refuse them, LNURL works as before.
+    for a in [&sats, &tips] {
+        store::set_bip353_signed(pool, a.id, false).await.unwrap();
+    }
+    let v = t.svc.view().await.unwrap();
+    assert_eq!(v["domains"][0]["addresses"][0]["bip353_signed"], json!(false));
+    assert_eq!(
+        live_addresses(pool, None).await,
+        vec![LiveAddress { address: "sats@pay.example.com".into(), lnurl: true, bip353: false }]
+    );
+    store::set_bip353_signed(pool, tips.id, true).await.unwrap();
+    assert_eq!(live_addresses(pool, None).await.len(), 2);
     let k = live_addresses(pool, Some(kid)).await;
     assert_eq!(k.len(), 1);
     assert_eq!(k[0].address, "kid@pay.example.com");

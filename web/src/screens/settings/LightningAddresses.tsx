@@ -114,7 +114,8 @@ export function items(d: PublicName, doms: Domains | undefined): Item[] {
       const kinds: Tag[] = [];
       if (a.bip353) kinds.push("bip353");
       if (every) kinds.push(a.lnurl ? "lnurl" : "lnurl_soon");
-      const live = (a.bip353 && a.verified) || a.lnurl;
+      const unsigned = a.bip353 && a.verified && a.bip353_signed === false;
+      const live = (a.bip353 && a.verified && !unsigned) || a.lnurl;
       out.push({
         key: `own-${a.id}`,
         address: a.address,
@@ -123,7 +124,9 @@ export function items(d: PublicName, doms: Domains | undefined): Item[] {
         kinds,
         status: live ? { tone: "ok", label: "Live" } : { tone: "warn", label: "Action needed" },
         action:
-          !a.bip353 || a.verified
+          unsigned
+          ? "Its BIP-353 record does not pass DNSSEC"
+          : !a.bip353 || a.verified
           ? waiting && !a.bip353
             ? "Not reachable over HTTPS yet"
             : undefined
@@ -586,7 +589,7 @@ function AddressDetail({
                 ? [
                     {
                       id: "records" as const,
-                      label: item.own.a.verified ? "BIP-353 DNS records" : "BIP-353 DNS records (to do)",
+                      label: item.own.a.verified && item.own.a.bip353_signed !== false ? "BIP-353 DNS records" : "BIP-353 DNS records (to do)",
                     },
                   ]
                 : []),
@@ -614,6 +617,12 @@ function AddressDetail({
                 ? "Allod keeps these records at the DNS provider; they show up within minutes."
                 : "Add these at your DNS host (the domain must use DNSSEC). Allod checks every few minutes, or use Check now."}
             </p>
+            {item.own.a.verified && item.own.a.bip353_signed === false && (
+              <p className="text-warn">
+                The record is served, but it does not pass DNSSEC, so wallets refuse to pay it. Turn DNSSEC on for{" "}
+                {item.own.d.name} at its registrar, or off and on again if it is on already.
+              </p>
+            )}
             <RecordRows
               records={item.own.d.records.filter((r) => r.name === item.own?.a.record_name)}
               managed={item.own.d.dns_provider_id !== null}

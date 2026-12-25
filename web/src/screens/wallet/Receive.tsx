@@ -59,11 +59,12 @@ function addressesFor(d: PublicName | undefined, doms: Domains | undefined, acco
     out.push({ address: d.zeus.address, live: d.zeus.verified, lnurl: true, status: "ZEUS Pay has not answered for it yet" });
   }
   for (const a of (doms?.domains ?? []).flatMap((x) => x.addresses).filter((a) => a.target === target)) {
+    const unsigned = a.verified && a.bip353_signed === false;
     out.push({
       address: a.address,
-      live: a.verified || a.lnurl,
+      live: (a.verified && !unsigned) || a.lnurl,
       lnurl: a.lnurl,
-      status: "its DNS record is not visible yet",
+      status: unsigned ? "its DNS record does not pass DNSSEC" : "its DNS record is not visible yet",
     });
   }
   for (const e of d.twelve_cash.filter((e) => e.target === target)) {

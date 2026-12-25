@@ -189,6 +189,10 @@ pub struct DomainService {
     apps: Arc<OnceCell<Arc<AppService>>>,
     status: Mutex<Status>,
     run_lock: tokio::sync::Mutex<()>,
+    /// When each address's BIP-353 record last passed DNSSEC (by address id).
+    signed_at: Mutex<HashMap<i64, i64>>,
+    /// Offers whose way in is a channel missing from the network graph, and since when.
+    channel_missing: Mutex<HashMap<String, i64>>,
     wake: Notify,
     /// The prism worker should look at the queue now (a retry was asked for).
     prism_wake: Notify,
@@ -255,7 +259,8 @@ pub struct LiveAddress {
 }
 
 /// The addresses paying into `target` (`None`: Main) that DNS checks confirmed, oldest first.
-/// Unverified ones are left out: a public name is not called live on a local guess.
+/// Unverified ones are left out: a public name is not called live on a local guess. Nor is a
+/// BIP-353 record that fails DNSSEC: payers refuse it.
 pub async fn live_addresses(pool: &AnyPool, target: Option<i64>) -> Vec<LiveAddress> {
     let (Ok(all), Ok(domains)) =
         (store::addresses(pool, None).await, store::list_domains(pool).await)
@@ -265,11 +270,11 @@ pub async fn live_addresses(pool: &AnyPool, target: Option<i64>) -> Vec<LiveAddr
     let names: HashMap<i64, String> = domains.into_iter().map(|d| (d.id, d.name)).collect();
     let mut live: Vec<_> = all
         .into_iter()
-        .filter(|a| a.pays_into(target) && a.verified && (a.lnurl || a.bip353))
+        .filter(|a| a.pays_into(target) && a.verified && (a.lnurl || a.bip353_payable()))
         .filter_map(|a| {
-            names
-                .get(&a.domain_id)
-                .map(|n| (a.created_at, a.id, format!("{}@{n}", a.username), a.lnurl, a.bip353))
+            names.get(&a.domain_id).map(|n| {
+                (a.created_at, a.id, format!("{}@{n}", a.username), a.lnurl, a.bip353_payable())
+            })
         })
         .collect();
     live.sort();
@@ -322,6 +327,8 @@ impl DomainService {
             apps,
             status: Mutex::new(Status::default()),
             run_lock: tokio::sync::Mutex::new(()),
+            signed_at: Default::default(),
+            channel_missing: Default::default(),
             wake: Notify::new(),
             prism_wake: Notify::new(),
             changed_since: Mutex::new(None),
@@ -807,7 +814,7 @@ impl DomainService {
             return Ok(());
         }
         let changed = sqlx::query(
-            "UPDATE ln_addresses SET domain_id = $1, username = $2, offer_id = NULL, verified = FALSE WHERE id = $3",
+            "UPDATE ln_addresses SET domain_id = $1, username = $2, offer_id = NULL, verified = FALSE, bip353_signed = NULL WHERE id = $3",
         )
         .bind(domain_id)
         .bind(&username)
@@ -1074,6 +1081,7 @@ impl DomainService {
                             "record_name": format!("{}.{}.", bip353_subname(&a.username), d.name),
                             "txt": txt,
                             "verified": a.verified,
+                            "bip353_signed": a.bip353_signed,
                             "lnurl_enabled": a.lnurl,
                             "bip353": a.bip353,
                             "lnurl": a.lnurl && d.served() && reachable,

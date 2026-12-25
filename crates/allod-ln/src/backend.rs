@@ -52,6 +52,11 @@ pub trait LightningBackend: Send + Sync + 'static {
     async fn node_channel_count(&self, _node_id: &str) -> BackendResult<Option<usize>> {
         Ok(None)
     }
+    /// The node ids at both ends of a public channel (the smaller first), from the node's
+    /// own network graph. `None` when the channel is not in it (or the backend cannot say).
+    async fn channel_ends(&self, _scid: u64) -> BackendResult<Option<(String, String)>> {
+        Ok(None)
+    }
     async fn balances(&self) -> BackendResult<Balances>;
 
     // channels & peers

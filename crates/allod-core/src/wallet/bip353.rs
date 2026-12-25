@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use dnssec_prover::rr::{Name, RR};
 use dnssec_prover::ser::parse_rr_stream;
-use dnssec_prover::validation::verify_rr_stream;
+use dnssec_prover::validation::{verify_rr_stream, ValidationError};
 
 /// DNS server used to build DNSSEC proofs when none is configured.
 pub const DEFAULT_RESOLVER: &str = "1.1.1.1:53";
@@ -257,15 +257,54 @@ pub async fn authoritative_txt(dns_name: &str, zone: &str) -> Option<Vec<String>
     }
 }
 
+/// Why a DNSSEC proof is not accepted.
+#[derive(Debug, Clone, thiserror::Error, PartialEq, Eq)]
+pub enum ProofError {
+    #[error("{0}")]
+    Refused(String),
+    /// Signed with an algorithm dnssec-prover does not know, which other wallets may.
+    #[error("the signature algorithm is not supported")]
+    Unsupported,
+}
+
+/// The smallest RSA key BIP-353 lets a wallet accept.
+const MIN_RSA_BITS: usize = 1024;
+
+/// The size of the modulus of an RSA key in DNSKEY form (RFC 3110): the exponent's length
+/// (one byte, or zero and two bytes), the exponent, the modulus. 0 when it is malformed.
+fn rsa_bits(pubkey: &[u8]) -> usize {
+    let (len, rest) = match pubkey {
+        [0, a, b, rest @ ..] => (usize::from(u16::from_be_bytes([*a, *b])), rest),
+        [n, rest @ ..] if *n != 0 => (usize::from(*n), rest),
+        _ => return 0,
+    };
+    let modulus = rest.get(len..).unwrap_or_default();
+    let zeros = modulus.iter().take_while(|b| **b == 0).count();
+    modulus.get(zeros).map_or(0, |top| (modulus.len() - zeros) * 8 - top.leading_zeros() as usize)
+}
+
 /// Checks a DNSSEC proof (an RR stream, RFC 9102 style) for `dns_name` at UNIX time
-/// `now` and returns the verified TXT values.
-pub fn verify_proof(proof: &[u8], dns_name: &str, now: u64) -> Result<Vec<String>, String> {
-    let rrs = parse_rr_stream(proof).map_err(|_| "unreadable proof".to_string())?;
-    let verified = verify_rr_stream(&rrs).map_err(|e| format!("{e:?}"))?;
-    if now < verified.valid_from || now > verified.expires {
-        return Err("the signatures are not valid now".into());
+/// `now` and returns the verified TXT values. BIP-353 forbids SHA-1 signatures and RSA keys
+/// under 1024 bits: dnssec-prover knows no SHA-1 algorithm, key sizes are checked here.
+pub fn verify_proof(proof: &[u8], dns_name: &str, now: u64) -> Result<Vec<String>, ProofError> {
+    let refused = |why: &str| ProofError::Refused(why.into());
+    let rrs = parse_rr_stream(proof).map_err(|_| refused("unreadable proof"))?;
+    let keys = || rrs.iter().filter_map(|rr| if let RR::DnsKey(k) = rr { Some(k) } else { None });
+    // 5, 7, 8 and 10 are the RSA algorithms, 5 and 7 with SHA-1.
+    if keys().any(|k| matches!(k.alg, 5 | 7 | 8 | 10) && rsa_bits(&k.pubkey) < MIN_RSA_BITS) {
+        return Err(refused("an RSA key is shorter than 1024 bits"));
     }
-    let name = Name::try_from(dns_name).map_err(|_| "bad name".to_string())?;
+    let verified = verify_rr_stream(&rrs).map_err(|e| match e {
+        ValidationError::UnsupportedAlgorithm if keys().any(|k| matches!(k.alg, 5 | 7)) => {
+            refused("signed with SHA-1")
+        }
+        ValidationError::UnsupportedAlgorithm => ProofError::Unsupported,
+        e => ProofError::Refused(format!("{e:?}")),
+    })?;
+    if now < verified.valid_from || now > verified.expires {
+        return Err(refused("the signatures are not valid now"));
+    }
+    let name = Name::try_from(dns_name).map_err(|_| refused("bad name"))?;
     Ok(verified
         .resolve_name(&name)
         .into_iter()
@@ -274,6 +313,73 @@ pub fn verify_proof(proof: &[u8], dns_name: &str, now: u64) -> Result<Vec<String
             _ => None,
         })
         .collect())
+}
+
+/// What one resolver says about the DNSSEC chain of a record that its zone serves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Chain {
+    /// The proof checks out and holds the record.
+    Good,
+    /// Payers cannot prove the record: unsigned, or the signatures fail.
+    Bad,
+    /// No verdict: no answer, an older record still in a cache, an unknown algorithm.
+    Unknown,
+}
+
+/// The verdict of a failed proof request. A validating resolver answers SERVFAIL for a chain
+/// that does not check out, and leaves the answer unauthenticated for an unsigned one.
+fn chain_of_error(e: &std::io::Error) -> Chain {
+    use dnssec_prover::query::ProofBuildingError as E;
+    match e.get_ref().and_then(|e| e.downcast_ref::<E>()) {
+        Some(E::Unauthenticated | E::ServerFailure) => Chain::Bad,
+        _ => Chain::Unknown,
+    }
+}
+
+/// `Some(true)` once any resolver leads to a good proof; `Some(false)` only when all of them
+/// find the chain bad, since one resolver may fail or not validate at all.
+fn agreed(verdicts: &[Chain]) -> Option<bool> {
+    if verdicts.contains(&Chain::Good) {
+        Some(true)
+    } else if !verdicts.is_empty() && verdicts.iter().all(|v| *v == Chain::Bad) {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+async fn chain_through(server: SocketAddr, dns_name: &str, txt: &str) -> Chain {
+    let Ok(qname) = Name::try_from(dns_name) else { return Chain::Unknown };
+    let build = dnssec_prover::query::build_txt_proof_async(server, &qname);
+    match tokio::time::timeout(std::time::Duration::from_secs(15), build).await {
+        Err(_) => Chain::Unknown,
+        Ok(Err(e)) => chain_of_error(&e),
+        Ok(Ok((proof, _ttl))) => {
+            match verify_proof(&proof, dns_name, crate::wallet::now() as u64) {
+                Ok(values) if values.iter().any(|v| v.eq_ignore_ascii_case(txt)) => Chain::Good,
+                Ok(_) | Err(ProofError::Unsupported) => Chain::Unknown,
+                Err(ProofError::Refused(e)) => {
+                    tracing::debug!(name = %dns_name, %server, error = %e, "BIP-353 chain refused");
+                    Chain::Bad
+                }
+            }
+        }
+    }
+}
+
+/// Whether payers can prove the TXT record `txt` at `dns_name` with DNSSEC, checked the way
+/// they do: a proof from the root keys, built through `validating` (Allod's DNSSEC resolver)
+/// and Google's. `None` when that cannot be told now. The zone must already serve the record.
+pub async fn record_signed(dns_name: &str, txt: &str, validating: SocketAddr) -> Option<bool> {
+    let google = SocketAddr::from(([8, 8, 8, 8], 53));
+    let (own, google) = tokio::join!(chain_through(validating, dns_name, txt), async {
+        if google == validating {
+            None
+        } else {
+            Some(chain_through(google, dns_name, txt).await)
+        }
+    });
+    agreed(&[Some(own), google].into_iter().flatten().collect::<Vec<_>>())
 }
 
 impl Bip353Resolver {
@@ -451,6 +557,81 @@ mod tests {
         let mut bad = proof.clone();
         bad[at] ^= 1;
         assert!(verify_proof(&bad, PROOF_NAME, PROOF_TIME).is_err(), "tampered");
+    }
+
+    /// A DNSKEY record at the root of the proof's wire form.
+    fn dnskey(alg: u8, modulus: &[u8]) -> Vec<u8> {
+        // Name ".", type 48, class IN, TTL, then flags (ZSK), protocol 3, algorithm, key.
+        let mut key = vec![1, 0, 3, alg, 3, 1, 0, 1];
+        key.extend_from_slice(modulus);
+        let mut rr = vec![0, 0, 48, 0, 1, 0, 0, 14, 16];
+        rr.extend_from_slice(&(key.len() as u16).to_be_bytes());
+        rr.extend_from_slice(&key);
+        rr
+    }
+
+    #[test]
+    fn rsa_key_sizes() {
+        let key = |modulus: &[u8]| [&[3, 1, 0, 1], modulus].concat();
+        assert_eq!(rsa_bits(&key(&[0x80; 128])), 1024);
+        assert_eq!(rsa_bits(&key(&[0x7f; 128])), 1023);
+        // Leading zeros do not count.
+        assert_eq!(rsa_bits(&key(&[&[0; 64][..], &[0xff; 64]].concat())), 512);
+        // An exponent with a three-byte length.
+        assert_eq!(rsa_bits(&[&[0, 0, 3, 1, 0, 1][..], &[0xff; 256]].concat()), 2048);
+        for bad in [&[][..], &[0], &[0, 0], &[3, 1], &[3, 1, 0, 1], &[3, 1, 0, 1, 0, 0]] {
+            assert_eq!(rsa_bits(bad), 0, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn proofs_with_short_rsa_keys_fail() {
+        let short = ProofError::Refused("an RSA key is shorter than 1024 bits".into());
+        let with = |rr: Vec<u8>| [proof(), rr].concat();
+        for alg in [5, 7, 8, 10] {
+            let p = with(dnskey(alg, &[0xff; 64]));
+            assert_eq!(verify_proof(&p, PROOF_NAME, PROOF_TIME), Err(short.clone()), "{alg}");
+        }
+        // An ECDSA key is short by nature.
+        let p = with(dnskey(13, &[0xff; 64]));
+        assert_ne!(verify_proof(&p, PROOF_NAME, PROOF_TIME), Err(short));
+    }
+
+    #[test]
+    fn chain_verdicts() {
+        use dnssec_prover::query::ProofBuildingError as E;
+        use Chain::{Bad, Good, Unknown};
+        assert_eq!(agreed(&[Bad, Good]), Some(true));
+        assert_eq!(agreed(&[Bad, Bad]), Some(false));
+        // One resolver may fail, or not validate at all.
+        assert_eq!(agreed(&[Bad, Unknown]), None);
+        assert_eq!(agreed(&[Unknown, Unknown]), None);
+        assert_eq!(agreed(&[]), None);
+        let of = |e: E| chain_of_error(&std::io::Error::other(e));
+        assert_eq!(of(E::Unauthenticated), Bad);
+        assert_eq!(of(E::ServerFailure), Bad);
+        // A resolver may still remember that the name did not exist.
+        assert_eq!(of(E::NoSuchName), Unknown);
+        assert_eq!(chain_of_error(&std::io::ErrorKind::ConnectionRefused.into()), Unknown);
+    }
+
+    /// Live check of the chain of signed, unsigned and broken zones (needs the internet):
+    /// `cargo test -- --ignored`.
+    #[tokio::test]
+    #[ignore]
+    async fn live_record_signed() {
+        let server = DEFAULT_RESOLVER.parse().unwrap();
+        let name = "matt.user._bitcoin-payment.mattcorallo.com.";
+        let txt = authoritative_txt(name, "mattcorallo.com").await.unwrap();
+        let uri = bitcoin_uris(txt).remove(0);
+        let (good, other, unsigned, broken) = tokio::join!(
+            record_signed(name, &uri, server),
+            record_signed(name, "bitcoin:?lno=lno1other", server),
+            record_signed("google.com.", "any", server),
+            record_signed("dnssec-failed.org.", "any", server),
+        );
+        assert_eq!((good, other), (Some(true), None));
+        assert_eq!((unsigned, broken), (Some(false), Some(false)));
     }
 
     #[test]

@@ -3,6 +3,7 @@ package net.allod.wallet.pay
 import java.io.ByteArrayInputStream
 import java.net.IDN
 import java.time.Duration
+import java.util.Properties
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.xbill.DNS.DClass
@@ -65,15 +66,26 @@ class Bip353Resolver(private val server: String = DEFAULT_SERVER) {
 . IN DS 20326 8 2 E06D44B80B8F1D39A95C0B0D7C65D08458E880409BBC683457104237C7F8EC8D
 . IN DS 38696 8 2 683D2D0ACB8C9B712A1948B27F741219298D0A450D612C483AF444A4C0FB2B16
 """
+
+        /**
+         * BIP-353 forbids signatures made with SHA-1, which dnsjava accepts by default:
+         * RSASHA1 (5) and RSASHA1-NSEC3-SHA1 (7) are off, so a zone signed only with them
+         * counts as unsigned. RSA keys under 1024 bits are refused by dnsjava's own default.
+         */
+        private val VALIDATION = Properties().apply {
+            setProperty("dnsjava.dnssec.algorithm.5", "false")
+            setProperty("dnsjava.dnssec.algorithm.7", "false")
+        }
     }
 
-    private fun resolver(): ValidatingResolver {
+    internal fun resolver(): ValidatingResolver {
         val host = server.substringBefore(':')
         val head = SimpleResolver(host).apply {
             server.substringAfter(':', "").toIntOrNull()?.let { port = it }
             timeout = Duration.ofSeconds(8)
         }
         return ValidatingResolver(head).apply {
+            init(VALIDATION)
             loadTrustAnchors(ByteArrayInputStream(ROOT_ANCHORS.trimIndent().toByteArray()))
             timeout = Duration.ofSeconds(20)
         }
