@@ -362,6 +362,35 @@ async fn list_transactions_pages_and_filters() {
     assert_eq!(r["error"]["code"], "BAD_REQUEST");
 }
 
+/// A page too large for a relay or for NIP-44's 64 KB arrives in parts that a client can follow by offset.
+#[tokio::test]
+async fn list_transactions_large_page_ends_early() {
+    let h = harness().await;
+    let (a, _) = h.connect(&["make_invoice", "list_transactions"], None, false).await;
+    let note = "x".repeat(4_000);
+    for i in 0..20u64 {
+        let r =
+            a.call("make_invoice", json!({"amount": 1_000 + i, "metadata": {"note": note}})).await;
+        assert!(r["error"].is_null(), "{r}");
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut pages = 0;
+    while seen.len() < 20 {
+        let r = a
+            .call("list_transactions", json!({"unpaid": true, "limit": 100, "offset": seen.len()}))
+            .await;
+        assert!(r.to_string().len() <= 40_960, "{} bytes", r.to_string().len());
+        assert_eq!(r["result"]["total_count"], 20);
+        let rows = r["result"]["transactions"].as_array().unwrap();
+        assert!(!rows.is_empty());
+        for t in rows {
+            assert!(seen.insert(t["transaction_id"].as_str().unwrap().to_string()), "listed twice");
+        }
+        pages += 1;
+    }
+    assert_eq!(pages, 3);
+}
+
 #[tokio::test]
 async fn create_connection_cannot_escalate() {
     let h = harness().await;
