@@ -1484,6 +1484,8 @@ export interface DomainAddress {
   txt: string | null;
   /** The TXT record is served with this offer. */
   verified: boolean;
+  /** Payers can prove the record with DNSSEC; null while not known, absent from an older server. */
+  bip353_signed?: boolean | null;
   /** LNURL is on for it (it answers LNURL whenever its domain is served). */
   lnurl_enabled: boolean;
   /** It publishes a BIP-353 record (off: LNURL only). */

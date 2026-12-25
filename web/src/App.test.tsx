@@ -4559,6 +4559,41 @@ describe("accounts", () => {
     await waitFor(() => expect(JSON.parse(proof)).toEqual({ target: "main", preimage }));
   });
 
+  it("does not call a BIP-353 address live when its record fails DNSSEC", async () => {
+    setSession({ token: "t", expires_at: Math.floor(Date.now() / 1000) + 3600, pubkey: pk });
+    const address = (id: number, username: string, bip353_signed: boolean | null) => ({
+      id,
+      domain_id: 2,
+      username,
+      address: `${username}@example.org`,
+      target: "main",
+      lnurl_enabled: false,
+      bip353: true,
+      verified: true,
+      bip353_signed,
+    });
+    let signed: boolean | null = false;
+    mockApi({
+      "/api/info": () => info(true),
+      "/api/accounts": () => ({ items: [], total: 0 }),
+      "/api/public-name": () => ({ status: { errors: [], synced_at: null }, twelve_cash: [], clank: [], alby: [], zeus: null, prefs: {} }),
+      "/api/domains": () => ({ gateways: [], dns_providers: [], domains: [{ id: 2, name: "example.org", served: false, dns_provider_id: null, records: [], addresses: [address(8, "pay", signed)] }] }),
+    });
+    renderAt("/settings/lightning-addresses");
+    const problem = /Its BIP-353 record does not pass DNSSEC/;
+    expect(await screen.findByText(problem)).toBeTruthy();
+    expect(screen.queryByText("Live")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Open pay@example.org" }));
+    fireEvent.click(screen.getByRole("tab", { name: "BIP-353 DNS records (to do)" }));
+    expect(screen.getByText(/wallets refuse to pay it/)).toBeTruthy();
+    cleanup();
+    // Not checked yet: the record is served, as far as Allod knows it works.
+    signed = null;
+    renderAt("/settings/lightning-addresses");
+    expect(await screen.findByText("Live")).toBeTruthy();
+    expect(screen.queryByText(problem)).toBeNull();
+  });
+
   it("shows the BIP-353 DNS records tab only on a BIP-353 address", async () => {
     setSession({ token: "t", expires_at: Math.floor(Date.now() / 1000) + 3600, pubkey: pk });
     const txtName = "pay.user._bitcoin-payment.example.org.";

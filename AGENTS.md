@@ -222,7 +222,9 @@ a REST API, and Nostr Wallet Connect. License: MIT.
   node (fixed when the offer is made): the wallet reconnects to the LSPs in use every 30 s
   (`Wallet::keep_lsps_connected`; ldk-node only reconnects to peers it has a channel
   with), domain sync retires a BIP-353 name's offer whose introduction nodes are neither
-  LSPs in use nor channel peers (`retire_unreachable_offers`) so the name gets a new one,
+  LSPs in use nor channel peers (`retire_unreachable_offers`) so the name gets a new one
+  (also when an offer names its introduction node by a public channel, as LDK often does,
+  and that channel has been missing from the network graph for an hour),
   and `receive` hands out the invoice alone when no offer can be made. The reply to the
   payer goes straight to the payer's reply-path node, which ldk-node dials with its
   address from the graph. That needs ldk-node
@@ -285,6 +287,12 @@ a REST API, and Nostr Wallet Connect. License: MIT.
   (with DNSSEC; DNS managed at deSEC or Njalla, domains bought through Njalla, a gateway
   rented at LNVPS or Sovereign Hybrid Compute when the node has no public address), and
   third-party names on twelve.cash, clank.money, ZEUS Pay and Alby.
+  Once an own name's TXT record is served, Allod also proves it with DNSSEC the way payers do
+  (`bip353::record_signed`, through `ALLOD_DNS_RESOLVER` and 8.8.8.8; hourly once it passed,
+  every pass until then) and keeps the verdict in `ln_addresses.bip353_signed` (migration
+  `0040`, `NULL` = not known): a record that fails is not called live. Both verifiers refuse
+  what BIP-353 forbids, SHA-1 signatures and RSA keys under 1024 bits: the server in
+  `verify_proof`, the wallet app through dnsjava's settings (`Bip353.kt`).
   An own-domain address can pay into Main, an account, or another wallet: its "Pays into"
   takes a `nostr+walletconnect://` link (kept in `secrets/` as `ln_address_<id>_nwc`, migration
   `0031`), and the LNURL callback asks that wallet for the invoice (`make_invoice`, LUD-21

@@ -210,6 +210,14 @@ pub struct DecodedInvoice {
     pub is_expired: bool,
 }
 
+/// One end of a public channel, as a compact blinded path names its introduction node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IntroChannel {
+    pub scid: u64,
+    /// The end with the greater node id (else the one with the smaller).
+    pub node_two: bool,
+}
+
 /// Decoded BOLT12 offer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DecodedOffer {
@@ -229,6 +237,10 @@ pub struct DecodedOffer {
     /// it by short channel id is left out).
     #[serde(default)]
     pub intro_nodes: Vec<String>,
+    /// The introduction nodes of the paths that name theirs by short channel id: payers
+    /// must find that channel in their network graph.
+    #[serde(default)]
+    pub intro_channels: Vec<IntroChannel>,
 }
 
 /// A created BOLT11 invoice.

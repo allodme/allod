@@ -100,9 +100,17 @@ pub struct Address {
     /// Paid by another wallet over Nostr Wallet Connect (`app_id` is then `None`, but not
     /// Main): LNURL only, no offer.
     pub external_nwc: bool,
+    /// Its BIP-353 record passes DNSSEC the way payers check it. `None`: not checked yet,
+    /// or the check could not finish.
+    pub bip353_signed: Option<bool>,
 }
 
 impl Address {
+    /// Payers can use its BIP-353 record, as far as the checks know.
+    pub fn bip353_payable(&self) -> bool {
+        self.bip353 && self.verified && self.bip353_signed != Some(false)
+    }
+
     /// Whether it pays into `target` (`None`: Main) of this node.
     pub fn pays_into(&self, target: Option<i64>) -> bool {
         !self.external_nwc && self.app_id == target
@@ -125,7 +133,8 @@ const GATEWAY_COLS: &str = "SELECT id, label, provider, ipv4, ipv6, mode, \
 const ADDRESS_COLS: &str = "SELECT id, domain_id, username, app_id, offer_id, \
     CAST(verified AS INTEGER) AS verified, verified_at, created_at, \
     CAST(lnurl AS INTEGER) AS lnurl, CAST(bip353 AS INTEGER) AS bip353, \
-    CAST(external_nwc AS INTEGER) AS external_nwc FROM ln_addresses";
+    CAST(external_nwc AS INTEGER) AS external_nwc, \
+    CAST(bip353_signed AS INTEGER) AS bip353_signed FROM ln_addresses";
 
 fn provider_row(r: &AnyRow) -> Result<DnsProvider, sqlx::Error> {
     Ok(DnsProvider {
@@ -193,6 +202,7 @@ fn address_row(r: &AnyRow) -> Result<Address, sqlx::Error> {
         lnurl: b(r, "lnurl")?,
         bip353: b(r, "bip353")?,
         external_nwc: b(r, "external_nwc")?,
+        bip353_signed: r.try_get::<Option<i64>, _>("bip353_signed")?.map(|v| v != 0),
     })
 }
 
@@ -411,6 +421,15 @@ pub async fn address(pool: &AnyPool, id: i64) -> Result<Option<Address>, DomainE
 pub async fn set_offer(pool: &AnyPool, id: i64, offer_id: &str) -> Result<(), DomainError> {
     sqlx::query("UPDATE ln_addresses SET offer_id = $1 WHERE id = $2")
         .bind(offer_id)
+        .bind(id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+pub async fn set_bip353_signed(pool: &AnyPool, id: i64, signed: bool) -> Result<(), DomainError> {
+    sqlx::query("UPDATE ln_addresses SET bip353_signed = $1 WHERE id = $2")
+        .bind(signed)
         .bind(id)
         .execute(pool)
         .await?;

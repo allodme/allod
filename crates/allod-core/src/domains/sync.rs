@@ -17,6 +17,13 @@ const EVERY: i64 = 300;
 const RETRY: i64 = 60;
 /// How often a gateway being bought is checked.
 const LNVPS_POLL: Duration = Duration::from_secs(15);
+/// How long the channel an offer names as its way in may be missing from the network graph
+/// before the offer is replaced.
+pub(super) const CHANNEL_GONE_SECS: i64 = 3600;
+/// How often a BIP-353 record that passed DNSSEC is checked again; others every pass.
+const SIGNED_EVERY: i64 = 3600;
+/// Names whose DNSSEC chain is checked at the same time.
+const SIGNED_AT_ONCE: usize = 4;
 /// Minimum time between two reconciles.
 const MIN_GAP: Duration = Duration::from_secs(10);
 
@@ -116,6 +123,7 @@ impl DomainService {
         let mut a_ok = HashMap::new();
         let mut health = HashMap::new();
         let mut ds = HashMap::new();
+        let mut to_prove = Vec::new();
         let mut provider_errors: HashMap<i64, Option<String>> = HashMap::new();
         for d in &domains {
             let mine: Vec<&Address> = addresses.iter().filter(|a| a.domain_id == d.id).collect();
@@ -138,6 +146,13 @@ impl DomainService {
                 if ok != a.verified {
                     let _ = store::set_verified(&self.pool, a.id, ok).await;
                 }
+                if ok && self.signed_check_due(a) {
+                    to_prove.push((
+                        a.id,
+                        format!("{}.{}.", bip353_subname(&a.username), d.name),
+                        txt,
+                    ));
+                }
             }
             if let Some(ip) = &ipv4 {
                 a_ok.insert(d.id, resolves_to(&d.name, ip).await);
@@ -149,6 +164,7 @@ impl DomainService {
             }
             self.check_reach(d).await;
         }
+        self.check_signed(to_prove).await;
         for (p, e) in provider_errors {
             let _ = store::set_provider_status(&self.pool, p, e.as_deref()).await;
         }
@@ -195,6 +211,33 @@ impl DomainService {
         Ok(())
     }
 
+    /// Whether the DNSSEC chain of an address's record should be checked now: it changed,
+    /// has not passed yet, or passed a while ago.
+    fn signed_check_due(&self, a: &Address) -> bool {
+        !a.verified
+            || a.bip353_signed != Some(true)
+            || self.signed_at.lock().unwrap().get(&a.id).is_none_or(|at| now() - at >= SIGNED_EVERY)
+    }
+
+    /// Checks that payers can prove these served records (address, record name, value) with
+    /// DNSSEC. No verdict (DNS trouble) leaves the last one.
+    async fn check_signed(&self, records: Vec<(i64, String, String)>) {
+        use futures_util::StreamExt;
+        let Some(resolver) = self.cfg.dns_resolver else { return };
+        futures_util::stream::iter(records)
+            .for_each_concurrent(SIGNED_AT_ONCE, |(id, name, txt)| async move {
+                let verdict = crate::wallet::bip353::record_signed(&name, &txt, resolver).await;
+                let Some(signed) = verdict else { return };
+                if !signed {
+                    tracing::warn!(%name, "domains: the BIP-353 record does not pass DNSSEC");
+                }
+                if store::set_bip353_signed(&self.pool, id, signed).await.is_ok() && signed {
+                    self.signed_at.lock().unwrap().insert(id, now());
+                }
+            })
+            .await;
+    }
+
     /// Retires the offers of BIP-353 names that payers can no longer reach, so the passes
     /// that follow give each name a new offer and publish it (DNS, twelve.cash, clank).
     ///
@@ -202,9 +245,11 @@ impl DomainService {
     /// node id: its offers name a connected peer as the introduction node of their blinded
     /// paths, fixed when the offer was made. When that peer is neither an LSP in use (which
     /// the wallet keeps connected) nor a channel peer (which ldk-node reconnects to), the
-    /// invoice requests of payers end there. Only offers whose every path names its
-    /// introduction node by node id are judged, and only while one of those lasting peers
-    /// is connected, so the new offer can go through it.
+    /// invoice requests of payers end there. LDK often names the introduction node by one
+    /// of its public channels instead (a shorter QR code): once that channel has closed,
+    /// payers cannot tell which node is meant, so the offer goes too. Offers are only
+    /// judged while one of those lasting peers is connected, so the new one can go through
+    /// it.
     pub(crate) async fn retire_unreachable_offers(&self) -> usize {
         let Some(wallet) = self.wallet.get() else { return 0 };
         let node = wallet.node();
@@ -225,6 +270,16 @@ impl DomainService {
         if !connected {
             return 0;
         }
+        // A missing channel says something only when the graph is there: it knows channels
+        // of a peer that new offers would go through.
+        let mut graph_ready = false;
+        for id in &lasting {
+            if node.node_channel_count(id).await.ok().flatten().is_some_and(|n| n > 0) {
+                graph_ready = true;
+                break;
+            }
+        }
+        let mut missing = std::collections::HashSet::new();
         let mut retired = 0;
         for o in offers.iter().filter(|o| o.state == "active") {
             let Some(name) = o
@@ -236,21 +291,45 @@ impl DomainService {
                 continue;
             };
             let Ok(d) = node.decode_offer(&o.offer).await else { continue };
-            if d.paths == 0
-                || d.intro_nodes.len() != d.paths
-                || d.intro_nodes.iter().any(|n| lasting.contains(&n.to_ascii_lowercase()))
-            {
+            if d.paths == 0 || d.intro_nodes.len() + d.intro_channels.len() != d.paths {
                 continue;
+            }
+            let mut through = d.intro_nodes;
+            let (mut unknown, mut gone) = (false, Vec::new());
+            for c in &d.intro_channels {
+                match node.channel_ends(c.scid).await {
+                    Ok(Some((one, two))) => through.push(if c.node_two { two } else { one }),
+                    Ok(None) if graph_ready => gone.push(c.scid),
+                    _ => unknown = true,
+                }
+            }
+            if unknown || through.iter().any(|n| lasting.contains(&n.to_ascii_lowercase())) {
+                continue;
+            }
+            if !gone.is_empty() {
+                // Gossip may be catching up: only a channel that stays away has closed.
+                missing.insert(o.offer_id.clone());
+                let since = *self
+                    .channel_missing
+                    .lock()
+                    .unwrap()
+                    .entry(o.offer_id.clone())
+                    .or_insert_with(now);
+                if now() - since < CHANNEL_GONE_SECS {
+                    continue;
+                }
             }
             tracing::info!(
                 name = %name,
-                through = %d.intro_nodes.join(","),
-                "domains: the offer goes through a node that is no longer a peer; replacing it"
+                through = %through.join(","),
+                closed_channels = ?gone,
+                "domains: payers can no longer reach the offer; replacing it"
             );
             if wallet.set_offer_state(&o.offer_id, "disabled").await.is_ok() {
                 retired += 1;
             }
         }
+        self.channel_missing.lock().unwrap().retain(|id, _| missing.contains(id));
         retired
     }
 

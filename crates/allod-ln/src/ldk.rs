@@ -479,6 +479,15 @@ impl LightningBackend for LdkServerBackend {
         }
     }
 
+    async fn channel_ends(&self, scid: u64) -> BackendResult<Option<(String, String)>> {
+        let request = GraphGetChannelRequest { short_channel_id: scid };
+        match call(UNARY_TIMEOUT, request, |r| self.client.graph_get_channel(r)).await {
+            Ok(r) => Ok(r.channel.map(|c| (c.node_one, c.node_two))),
+            Err(BackendError::InvalidRequest(_)) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
     async fn balances(&self) -> BackendResult<Balances> {
         let r = call(UNARY_TIMEOUT, GetBalancesRequest::default(), |r| self.client.get_balances(r))
             .await?;
@@ -970,6 +979,19 @@ impl LightningBackend for LdkServerBackend {
                 .iter()
                 .filter_map(|p| match &p.introduction_node {
                     Some(t::blinded_path::IntroductionNode::NodeId(id)) => Some(id.clone()),
+                    _ => None,
+                })
+                .collect(),
+            intro_channels: r
+                .paths
+                .iter()
+                .filter_map(|p| match &p.introduction_node {
+                    Some(t::blinded_path::IntroductionNode::DirectedScid(d)) => {
+                        Some(IntroChannel {
+                            scid: d.scid,
+                            node_two: d.direction() == t::ChannelDirection::NodeTwo,
+                        })
+                    }
                     _ => None,
                 })
                 .collect(),

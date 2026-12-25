@@ -33,6 +33,7 @@ struct State {
     offers: HashMap<String, (CreatedOffer, Option<u64>)>,
     /// Introduction node of each offer's blinded path.
     offer_intros: HashMap<String, String>,
+    offer_intro_channels: HashMap<String, IntroChannel>,
     channels: Vec<Channel>,
     peers: Vec<Peer>,
     counter: u64,
@@ -82,6 +83,10 @@ pub struct MockBackend {
     pub offers_fail: std::sync::atomic::AtomicBool,
     /// The introduction node new offers go through (none: no blinded path).
     pub offer_intro: Mutex<Option<String>>,
+    /// Same, named by short channel id (used when `offer_intro` is not set).
+    pub offer_intro_channel: Mutex<Option<IntroChannel>>,
+    /// The public channels in the network graph: short channel id and both ends.
+    pub graph: Mutex<HashMap<u64, (String, String)>>,
     /// `max_fee_msat` of the latest send (BOLT11 or BOLT12).
     pub last_max_fee: Mutex<Option<u64>>,
     /// Expiry the wallet asked for on the latest invoice.
@@ -124,6 +129,8 @@ impl MockBackend {
             jit_receive: std::sync::atomic::AtomicBool::new(false),
             offers_fail: std::sync::atomic::AtomicBool::new(false),
             offer_intro: Mutex::new(None),
+            offer_intro_channel: Mutex::new(None),
+            graph: Mutex::new(HashMap::new()),
             network: Network::Regtest,
         }
     }
@@ -466,6 +473,14 @@ impl LightningBackend for MockBackend {
         let state = self.state.lock().unwrap();
         Ok(GraphStats { channels: state.channels.len() as u64, nodes: 0 })
     }
+    async fn node_channel_count(&self, node_id: &str) -> BackendResult<Option<usize>> {
+        let graph = self.graph.lock().unwrap();
+        let n = graph.values().filter(|(a, b)| a == node_id || b == node_id).count();
+        Ok((n > 0).then_some(n))
+    }
+    async fn channel_ends(&self, scid: u64) -> BackendResult<Option<(String, String)>> {
+        Ok(self.graph.lock().unwrap().get(&scid).cloned())
+    }
     async fn balances(&self) -> BackendResult<Balances> {
         let before = self.balance_before_snapshot_gate.lock().unwrap().take();
         if let Some(gate) = before {
@@ -756,9 +771,12 @@ impl LightningBackend for MockBackend {
         let id = self.next_id();
         let created = CreatedOffer { offer: format!("lno1mock{id}"), offer_id: id.clone() };
         let intro = self.offer_intro.lock().unwrap().clone();
+        let channel = *self.offer_intro_channel.lock().unwrap();
         let mut s = self.state.lock().unwrap();
         if let Some(intro) = intro {
             s.offer_intros.insert(id.clone(), intro);
+        } else if let Some(channel) = channel {
+            s.offer_intro_channels.insert(id.clone(), channel);
         }
         s.offers.insert(id, (created.clone(), amount_msat));
         Ok(created)
@@ -767,13 +785,18 @@ impl LightningBackend for MockBackend {
         let id = offer
             .strip_prefix("lno1mock")
             .ok_or_else(|| BackendError::InvalidRequest("invalid offer".into()))?;
-        let (amount, intro) = {
+        let (amount, intro, channel) = {
             let s = self.state.lock().unwrap();
-            (s.offers.get(id).and_then(|o| o.1), s.offer_intros.get(id).cloned())
+            (
+                s.offers.get(id).and_then(|o| o.1),
+                s.offer_intros.get(id).cloned(),
+                s.offer_intro_channels.get(id).copied(),
+            )
         };
         Ok(DecodedOffer {
-            paths: usize::from(intro.is_some()),
+            paths: usize::from(intro.is_some() || channel.is_some()),
             intro_nodes: intro.into_iter().collect(),
+            intro_channels: channel.into_iter().collect(),
             offer_id: id.into(),
             description: Some("mock offer".into()),
             issuer: None,
