@@ -10,7 +10,7 @@ ARG DEBIAN_IMAGE=debian:bookworm-20261020-slim
 # Where to fetch the pinned revision from. Git accepts a local path as well as a URL, so
 # LDK_SERVER_REPO=/path/to/ldk-server builds from a checkout when offline.
 ARG LDK_SERVER_REPO=https://github.com/lightningdevkit/ldk-server.git
-ARG LDK_SERVER_REV=e355309443c83304e517ef147dbf89a2669f94a6
+ARG LDK_SERVER_REV=3dd35e86bfbdec0e8485a8ab8569d7bfd83f14a6
 # Where the ldk-server binaries come from: the `build` stage below (default), or an
 # earlier image of the same pin. CI passes `allod-ldk-server:ldk-<rev>` when it exists, so
 # only the runtime stage (packages, entrypoint scripts) is rebuilt and the scripts are

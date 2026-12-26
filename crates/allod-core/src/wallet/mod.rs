@@ -3231,7 +3231,12 @@ impl Wallet {
                 Ok(())
             }
             LnEvent::ChannelStateChanged {
-                state, reason, user_channel_id, funding_txid, ..
+                state,
+                reason,
+                open_failed,
+                user_channel_id,
+                funding_txid,
+                ..
             } => {
                 if let (Some(u), Some(f)) = (&user_channel_id, &funding_txid) {
                     self.record_funding(u, f, false, None).await?;
@@ -3241,7 +3246,7 @@ impl Wallet {
                 // dropped and the payment fails back to the payer. The invoice itself stays
                 // payable, so record why the last attempt did not arrive instead of leaving
                 // the user watching an idle "waiting for payment" screen.
-                if state == "OpenFailed" {
+                if open_failed {
                     let why = reason
                         .filter(|r| !r.trim().is_empty())
                         .unwrap_or_else(|| "the LSP aborted the channel opening".to_string());
