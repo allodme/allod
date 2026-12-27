@@ -253,6 +253,9 @@ pub const JIT_MIN_RECEIVE_MSAT: u64 = 5_000_000;
 /// Internal holds have no HTLC deadline. Leave 24 hours after invoice expiry for an
 /// in-flight settle/cancel request, then release payer reservation (SPEC §6.7).
 const INTERNAL_HOLD_EXPIRY_GRACE_SECS: i64 = 24 * 60 * 60;
+/// How long after its invoice's expiry a canceled hold is still checked for a late payment.
+/// LDK accepts one until two hours after the expiry, by block time.
+const CANCELED_HOLD_WATCH_SECS: i64 = 24 * 60 * 60;
 /// Journal entry kind that gives back to Main a reconcile loss later explained by a
 /// payment settling after its reserve was released.
 const RECONCILE_OFFSET: &str = "reconcile_offset";
@@ -1883,7 +1886,8 @@ impl Wallet {
         }
     }
 
-    /// Cancels a hold invoice owned by `app_id`.
+    /// Cancels a hold invoice owned by `app_id`. Canceling it again succeeds: an app that
+    /// was told to retry may find the cancellation completed in the meantime.
     pub async fn cancel_hold(
         &self,
         app_id: Option<i64>,
@@ -1891,7 +1895,10 @@ impl Wallet {
     ) -> Result<Tx, WalletError> {
         let hash = payment_hash.trim().to_ascii_lowercase();
         let tx = self.owned_hold(app_id, &hash).await?;
-        if !["PENDING", "ACCEPTED", "CANCELING"].contains(&tx.state.as_str()) {
+        if tx.state == "CANCELED" {
+            return Ok(tx);
+        }
+        if !["PENDING", "ACCEPTED", "EXPIRED", "CANCELING"].contains(&tx.state.as_str()) {
             return Err(WalletError::BadRequest(format!("hold invoice is {}", tx.state)));
         }
         let t = now();
@@ -1906,7 +1913,14 @@ impl Wallet {
         } else {
             // Persist intent before the RPC: a lost reply must not make the hold
             // look canceled while the node may still receive or settle it.
-            store::transition(&mut dbtx, tx.id, &["PENDING", "ACCEPTED"], "CANCELING", t).await?;
+            store::transition(
+                &mut dbtx,
+                tx.id,
+                &["PENDING", "ACCEPTED", "EXPIRED"],
+                "CANCELING",
+                t,
+            )
+            .await?;
         }
         let out = store::by_id(&mut dbtx, tx.id).await?.ok_or(WalletError::NotFound)?;
         dbtx.commit().await?;
@@ -1919,7 +1933,8 @@ impl Wallet {
         }
     }
 
-    /// Complete an external cancellation only when the backend confirms failure.
+    /// Complete an external cancellation only when the backend confirms failure, or that
+    /// nothing was paid by the time the invoice expired.
     async fn retry_cancel_hold(&self, tx: &Tx) -> Result<Tx, WalletError> {
         let id = tx.ln_payment_id.as_deref().ok_or_else(|| {
             WalletError::Internal("external hold has no backend payment id".into())
@@ -1931,9 +1946,14 @@ impl Wallet {
             Ok(Some(p)) if p.status == LnStatus::Failed => {
                 self.hold_failed_by_node(tx.id).await?;
             }
+            // An unpaid invoice has no backend payment to fail. Until it expires it can
+            // still be paid, so the cancellation stays open.
+            Ok(None) => {
+                self.cancel_unpaid_hold(tx).await?;
+            }
             _ => {
-                // An unpaid invoice has no backend payment yet. InvalidPaymentId,
-                // transport errors, and timeouts all leave the outcome unknown.
+                // InvalidPaymentId, transport errors, and timeouts all leave the
+                // outcome unknown.
                 if self.node.bolt11_fail_for_id(id).await.is_ok() {
                     self.hold_failed_by_node(tx.id).await?;
                 }
@@ -1941,6 +1961,25 @@ impl Wallet {
         }
         let mut c = self.conn().await?;
         store::by_id(&mut c, tx.id).await?.ok_or(WalletError::NotFound)
+    }
+
+    /// Completes the cancellation of an expired hold invoice the backend has no payment for.
+    /// Returns false while the invoice can still be paid. A payment that arrives all the same
+    /// (LDK allows some time after the expiry) is failed by `apply_claimable`.
+    async fn cancel_unpaid_hold(&self, tx: &Tx) -> Result<bool, WalletError> {
+        let t = now();
+        if tx.expires_at.is_none_or(|e| e >= t) {
+            return Ok(false);
+        }
+        let _g = self.write_lock.lock().await;
+        let mut c = self.conn().await?;
+        if store::transition(&mut c, tx.id, &["CANCELING"], "CANCELED", t).await? {
+            if let Some(tx) = store::by_id(&mut c, tx.id).await? {
+                drop(c);
+                self.notify(&tx);
+            }
+        }
+        Ok(true)
     }
 
     async fn owned_hold(&self, app_id: Option<i64>, hash: &str) -> Result<Tx, WalletError> {
@@ -3839,14 +3878,17 @@ impl Wallet {
             }
         }
         // Recover held HTLCs even if PaymentClaimable was missed. An invoice
-        // does not have a backend payment record until an HTLC arrives.
+        // does not have a backend payment record until an HTLC arrives. A hold canceled
+        // unpaid is watched past its expiry: a late HTLC must be failed.
         let holds: Vec<Tx> = {
             let mut c = self.conn().await?;
             sqlx::query_as::<_, Tx>(&format!(
                 "SELECT {} FROM transactions WHERE direction = 'incoming' AND hold = TRUE \
-                 AND self_payment = FALSE AND state IN ('PENDING', 'EXPIRED', 'CANCELING')",
+                 AND self_payment = FALSE AND (state IN ('PENDING', 'EXPIRED', 'CANCELING') \
+                 OR (state = 'CANCELED' AND claimable_amount_msat IS NULL AND expires_at > $1))",
                 store::TX_COLUMNS
             ))
+            .bind(t - CANCELED_HOLD_WATCH_SECS)
             .fetch_all(&mut *c)
             .await?
         };
@@ -3888,9 +3930,12 @@ impl Wallet {
                     }
                 }
                 Ok(None) if tx.state == "CANCELING" => {
-                    // No HTLC exists yet. Keep cancellation intent for any
-                    // late arrival, but it does not block unrelated balances.
-                    absent_cancel_ids.insert(tx.id);
+                    // No HTLC exists yet. Until the invoice expires, keep cancellation
+                    // intent for any late arrival, but it does not block unrelated balances.
+                    let canceled = self.cancel_unpaid_hold(&tx).await?;
+                    if !canceled {
+                        absent_cancel_ids.insert(tx.id);
+                    }
                 }
                 Ok(None) if tx.state == "PENDING" && tx.expires_at.is_some_and(|e| e < t) => {
                     let _g = self.write_lock.lock().await;
