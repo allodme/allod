@@ -2268,6 +2268,87 @@ async fn cancel_before_htlc_retries_when_backend_later_sees_payment() {
     assert_healthy(&t).await;
 }
 
+/// A hold invoice nobody paid, whose invoice expired `ago` seconds ago.
+async fn unpaid_expired_hold(t: &T, seed: u8, ago: i64) -> (Tx, String) {
+    let hash = sha256_hex(&[seed; 32]);
+    let tx = t
+        .wallet
+        .create_hold_invoice(
+            InvoiceRequest { amount_msat: Some(9_000), ..Default::default() },
+            &hash,
+        )
+        .await
+        .unwrap();
+    expire_hold(t, tx.id, ago).await;
+    (tx, hash)
+}
+
+async fn expire_hold(t: &T, id: i64, ago: i64) {
+    sqlx::query("UPDATE transactions SET expires_at = $1 WHERE id = $2")
+        .bind(now() - ago)
+        .bind(id)
+        .execute(&t.pool)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn cancel_of_unpaid_hold_completes_once_the_invoice_expired() {
+    // Asked again by the app after the expiry.
+    let t = setup().await;
+    let (tx, hash) = unpaid_expired_hold(&t, 37, -3600).await;
+    assert_eq!(t.wallet.cancel_hold(None, &hash).await.unwrap().state, "CANCELING");
+    assert_eq!(t.wallet.cancel_hold(None, &hash).await.unwrap().state, "CANCELING");
+    expire_hold(&t, tx.id, 60).await;
+    assert_eq!(t.wallet.cancel_hold(None, &hash).await.unwrap().state, "CANCELED");
+    // Repeating it is not an error, or the app would retry forever.
+    assert_eq!(t.wallet.cancel_hold(None, &hash).await.unwrap().state, "CANCELED");
+
+    // Completed by reconcile first.
+    let (tx, hash) = unpaid_expired_hold(&t, 38, -3600).await;
+    assert_eq!(t.wallet.cancel_hold(None, &hash).await.unwrap().state, "CANCELING");
+    t.wallet.reconcile().await.unwrap();
+    assert_eq!(t.wallet.transaction(&tx.public_id).await.unwrap().state, "CANCELING");
+    expire_hold(&t, tx.id, 60).await;
+    t.wallet.reconcile().await.unwrap();
+    assert_eq!(t.wallet.transaction(&tx.public_id).await.unwrap().state, "CANCELED");
+    assert_eq!(t.wallet.cancel_hold(None, &hash).await.unwrap().state, "CANCELED");
+
+    // Marked expired before the app asks.
+    let (tx, hash) = unpaid_expired_hold(&t, 39, 60).await;
+    t.wallet.reconcile().await.unwrap();
+    assert_eq!(t.wallet.transaction(&tx.public_id).await.unwrap().state, "EXPIRED");
+    assert_eq!(t.wallet.cancel_hold(None, &hash).await.unwrap().state, "CANCELED");
+    assert!(t.node.failed().is_empty());
+    assert_healthy(&t).await;
+}
+
+#[tokio::test]
+async fn late_payment_of_a_hold_canceled_unpaid_is_failed_back() {
+    let t = setup().await; // No event subscriber: PaymentClaimable is lost.
+    let (tx, hash) = unpaid_expired_hold(&t, 40, 60).await;
+    assert_eq!(t.wallet.cancel_hold(None, &hash).await.unwrap().state, "CANCELED");
+    t.node.hold_htlc(&hash, 9_000, 500);
+    t.wallet.reconcile().await.unwrap();
+    assert_eq!(t.node.failed(), vec![hash]);
+    assert_eq!(t.wallet.transaction(&tx.public_id).await.unwrap().state, "CANCELED");
+    assert_eq!(t.wallet.balance(None).await.unwrap(), 1_000_000_000);
+    assert_healthy(&t).await;
+}
+
+#[tokio::test]
+async fn expired_hold_with_a_payment_is_canceled_only_when_the_node_fails_it() {
+    let t = setup().await;
+    let (tx, hash) = unpaid_expired_hold(&t, 41, 60).await;
+    t.node.hold_htlc(&hash, 9_000, 500);
+    *t.node.hold_fail_error.lock().unwrap() = Some(BackendError::Timeout);
+    assert_eq!(t.wallet.cancel_hold(None, &hash).await.unwrap().state, "CANCELING");
+    t.wallet.reconcile().await.unwrap();
+    assert_eq!(t.wallet.transaction(&tx.public_id).await.unwrap().state, "CANCELED");
+    assert_eq!(t.node.failed(), vec![hash]);
+    assert_healthy(&t).await;
+}
+
 /// A local LNURL-pay service for `name`, answering with mock invoices. `bad_amount`
 /// makes it return an invoice for 1 msat more than asked.
 async fn lnurl_service(bad_amount: bool) -> String {
