@@ -418,6 +418,76 @@ async fn backend_over_cap_success_is_quarantined_without_overdraft() {
     assert_healthy(&t).await;
 }
 
+/// ldk-server may report a success without the payment's record; the event then only names
+/// the payment, its hash, preimage and fee, not the offer or the amount.
+#[tokio::test]
+async fn success_event_without_offer_or_amount_settles() {
+    let t = setup().await;
+    t.wallet.start();
+    *t.node.send.lock().unwrap() = SendBehaviour::Hang;
+    let bolt11 = t
+        .wallet
+        .pay(PayRequest { payment: external_invoice(50_000, 64), ..Default::default() })
+        .await
+        .unwrap();
+    let bolt12 = t
+        .wallet
+        .pay(PayRequest {
+            payment: "lno1mockexternal".into(),
+            amount_msat: Some(60_000),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    for (tx, kind) in [
+        (
+            &bolt11,
+            LnPaymentKind::Bolt11 {
+                payment_hash: bolt11.payment_hash.clone().unwrap(),
+                preimage: Some("aa".repeat(32)),
+                payment_secret: None,
+            },
+        ),
+        (
+            &bolt12,
+            LnPaymentKind::Bolt12Offer {
+                payment_hash: Some("cc".repeat(32)),
+                preimage: Some("bb".repeat(32)),
+                offer_id: String::new(),
+                payer_note: None,
+                quantity: None,
+                lsp_fee_msat: None,
+            },
+        ),
+    ] {
+        assert_eq!(tx.state, "PENDING");
+        t.node.emit(LnEvent::PaymentSuccessful {
+            preimage: kind.preimage().map(str::to_string),
+            bolt12_invoice: None,
+            payment: LnPayment {
+                id: tx.ln_payment_id.clone().unwrap(),
+                kind,
+                direction: Direction::Outbound,
+                status: LnStatus::Succeeded,
+                amount_msat: None,
+                fee_msat: Some(1_000),
+                updated_at: 0,
+            },
+        });
+        for _ in 0..100 {
+            if t.wallet.transaction(&tx.public_id).await.unwrap().state != "PENDING" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let after = t.wallet.transaction(&tx.public_id).await.unwrap();
+        assert_eq!(after.state, "SETTLED");
+        assert_eq!((after.amount_msat, after.fee_msat), (tx.amount_msat, 1_000));
+        assert!(after.preimage.is_some());
+    }
+    assert_healthy(&t).await;
+}
+
 #[tokio::test]
 async fn failed_payment_releases_reserve() {
     let t = setup().await;
@@ -1759,10 +1829,35 @@ async fn jit_channel_open_failure_is_recorded_on_the_invoice() {
         })
         .await
         .unwrap();
+    // Nor may the end of a channel that worked count as a failed opening. The event after it
+    // leaves a trace, so once that shows, the wallet has handled both.
+    t.node.emit(LnEvent::ChannelStateChanged {
+        channel_id: "22".repeat(32),
+        counterparty_node_id: Some("02".to_string() + &"33".repeat(32)),
+        state: "Closed".into(),
+        open_failed: false,
+        reason: Some("Channel closed cooperatively".into()),
+        user_channel_id: None,
+        funding_txid: None,
+    });
+    t.node.emit(LnEvent::SpliceNegotiated {
+        user_channel_id: "u1".into(),
+        funding_txid: "bb".repeat(32),
+    });
+    for _ in 0..100 {
+        if t.wallet.channel_fundings().await.unwrap().contains_key("u1") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(t.wallet.channel_fundings().await.unwrap().contains_key("u1"));
+    assert!(t.wallet.transaction(&tx.public_id).await.unwrap().failure_reason.is_none());
+
     t.node.emit(LnEvent::ChannelStateChanged {
         channel_id: "11".repeat(32),
         counterparty_node_id: Some("02".to_string() + &"33".repeat(32)),
-        state: "OpenFailed".into(),
+        state: "Closed".into(),
+        open_failed: true,
         reason: Some(
             "Channel closed because the peer disconnected prior to the channel being funded".into(),
         ),
@@ -2944,6 +3039,41 @@ async fn colliding_hash_without_event_secret_is_quarantined() {
     assert_healthy(&t).await;
 }
 
+/// A sent payment reported without its secret settles only while the hash names one invoice.
+#[tokio::test]
+async fn outgoing_success_without_secret_needs_a_single_invoice() {
+    let t = setup().await;
+    *t.node.send.lock().unwrap() = SendBehaviour::Hang;
+    let sent = t
+        .wallet
+        .pay(PayRequest { payment: external_invoice(50_000, 65), ..Default::default() })
+        .await
+        .unwrap();
+    assert!(sent.payment_secret.is_some());
+    let hash = sent.payment_hash.clone().unwrap();
+    let mut c = t.pool.acquire().await.unwrap();
+    let found = store::outgoing_bolt11_candidates(&mut c, &hash, None).await.unwrap();
+    assert_eq!(found.iter().map(|tx| tx.id).collect::<Vec<_>>(), [sent.id]);
+
+    store::insert(
+        &mut c,
+        &store::NewTx {
+            direction: "outgoing",
+            payment_type: "bolt11",
+            state: "FAILED",
+            amount_msat: 99_000,
+            payment_hash: Some(hash.clone()),
+            payment_secret: Some("ee".repeat(32)),
+            ..Default::default()
+        },
+        now(),
+    )
+    .await
+    .unwrap();
+    let error = store::outgoing_bolt11_candidates(&mut c, &hash, None).await.unwrap_err();
+    assert!(error.to_string().contains("secret"), "{error}");
+}
+
 #[tokio::test]
 async fn successful_receipt_without_amount_does_not_settle_zero() {
     let t = setup().await;
@@ -3507,6 +3637,7 @@ async fn channel_fundings_keep_the_opening_and_each_splice() {
         channel_id: "11".repeat(32),
         counterparty_node_id: None,
         state: "Pending".into(),
+        open_failed: false,
         reason: None,
         user_channel_id: Some("u1".into()),
         funding_txid: Some(open.clone()),

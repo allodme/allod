@@ -363,10 +363,16 @@ pub async fn outgoing_bolt11_candidates(
     if rows.is_empty() {
         return Ok(rows);
     }
-    if payment_secret.is_none() && rows.iter().any(|tx| tx.payment_secret.is_some()) {
-        return Err(WalletError::Internal(
-            "outgoing BOLT11 event omits a payment secret needed to disambiguate payments".into(),
-        ));
+    if payment_secret.is_none() {
+        // ldk-server can report a success without the payment's record, so without its
+        // secret. That is enough while every attempt paid the same invoice.
+        if rows.iter().any(|tx| tx.payment_secret != rows[0].payment_secret) {
+            return Err(WalletError::Internal(
+                "outgoing BOLT11 event omits a payment secret needed to disambiguate payments"
+                    .into(),
+            ));
+        }
+        return Ok(rows);
     }
     if let Some(secret) = payment_secret {
         let exact: Vec<Tx> = rows

@@ -9,6 +9,8 @@
 #               (default: $ALLOD_SHIP_HOST)
 #   services    space- or comma-separated compose services (default: allod), e.g.
 #               "allod bitcoind"; built as deploy/compose.yaml's build: sections say
+#               ldk-server only goes together with allod: another version of its API would
+#               have the Allod there misread payments
 #   remote-dir  the stack's directory there (default: found from the running stack)
 #
 # Nothing is written on the remote host except the images: the services are recreated
@@ -32,6 +34,11 @@ services=$(echo "$services" | tr ',' ' ' | xargs)
 root=$(cd "$(dirname "$0")/.." && pwd)
 say() { printf '\033[1m==> %s\033[0m\n' "$*"; }
 die() { printf 'ship: %s\n' "$*" >&2; exit 1; }
+
+case " $services " in
+  *" allod "*) ;;
+  *" ldk-server "*) die "ship ldk-server together with allod: \"allod ldk-server\"" ;;
+esac
 
 rev=$(git -C "$root" rev-parse --short HEAD)
 git -C "$root" diff --quiet HEAD -- || rev="$rev-dirty"

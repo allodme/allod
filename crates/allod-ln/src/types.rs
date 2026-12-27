@@ -313,6 +313,10 @@ pub enum LnEvent {
         /// Why the channel closed, as ldk-server reports it (for example
         /// "Channel closed because the peer disconnected prior to the channel being funded").
         reason: Option<String>,
+        /// The channel closed before it was funded: its opening failed. ldk-server reports
+        /// every closure as `Closed`, so this comes from the kind of reason.
+        #[serde(default)]
+        open_failed: bool,
         /// The channel's local id, and its funding transaction when known.
         user_channel_id: Option<String>,
         funding_txid: Option<String>,

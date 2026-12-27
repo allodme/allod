@@ -8,7 +8,10 @@ use async_trait::async_trait;
 use ldk_server_client::client::LdkServerClient;
 use ldk_server_client::error::{LdkServerError, LdkServerErrorCode};
 use ldk_server_client::ldk_server_grpc::api::*;
-use ldk_server_client::ldk_server_grpc::events::{event_envelope, EventEnvelope};
+use ldk_server_client::ldk_server_grpc::events::{
+    event_envelope, ChannelState, ChannelStateChangeReason, ChannelStateChangeReasonKind,
+    EventEnvelope,
+};
 use ldk_server_client::ldk_server_grpc::types as t;
 use rand::Rng;
 use tokio::sync::broadcast;
@@ -79,6 +82,29 @@ where
             }
             Ok(r) => return r.map_err(map_err),
         }
+    }
+}
+
+/// How often, and how far apart, the record of a payment is asked for when an event came
+/// without it.
+const RECORD_ATTEMPTS: u32 = 3;
+const RECORD_RETRY: Duration = Duration::from_millis(250);
+
+/// How ldk-server's client reports an answer it cannot read.
+const DECODE_MESSAGE: &str = "Failed to decode gRPC response";
+
+/// Names the cause when node info cannot be read: an ldk-server with another version of the
+/// API. lightningdevkit/ldk-server#341 renumbered the fields of most messages, and in this
+/// one the types of the old and new fields differ, so mixing them up always fails here.
+fn other_api(e: BackendError) -> BackendError {
+    match e {
+        BackendError::Unavailable(m) if m.starts_with(DECODE_MESSAGE) => {
+            tracing::debug!(error = %m, "cannot read ldk-server's node info");
+            BackendError::Unsupported(
+                "this version of ldk-server; run the one this Allod release comes with",
+            )
+        }
+        e => e,
     }
 }
 
@@ -153,6 +179,14 @@ impl LdkServerBackend {
     async fn event_loop(self) {
         let mut backoff = Duration::from_millis(500);
         loop {
+            // An ldk-server that speaks another version of the API must not be listened to:
+            // its events would be read as different ones.
+            if let Err(e) = self.node_info().await {
+                tracing::debug!(error = %e, "ldk-server not ready for the event stream");
+                tokio::time::sleep(backoff).await;
+                backoff = (backoff * 2).min(Duration::from_secs(30));
+                continue;
+            }
             match self.client.subscribe_events().await {
                 Ok(mut stream) => {
                     tracing::info!("ldk-server event stream connected");
@@ -161,7 +195,7 @@ impl LdkServerBackend {
                     while let Some(msg) = stream.next_message().await {
                         match msg {
                             Ok(env) => {
-                                if let Some(ev) = convert_event(env) {
+                                if let Some(ev) = self.read_event(env).await {
                                     let _ = self.events.send(ev);
                                 }
                             }
@@ -180,11 +214,33 @@ impl LdkServerBackend {
         }
     }
 
-    /// Node info subset (used by health checks).
+    /// Converts an event, asking for the payment's record when it came without one.
+    async fn read_event(&self, mut env: EventEnvelope) -> Option<LnEvent> {
+        let Some(id) = payment_without_record(&env).map(str::to_string) else {
+            return convert_event(env);
+        };
+        for attempt in 0..RECORD_ATTEMPTS {
+            if attempt > 0 {
+                tokio::time::sleep(RECORD_RETRY).await;
+            }
+            let request = GetPaymentDetailsRequest { payment_id: id.clone() };
+            let answer = call(UNARY_TIMEOUT, request, |r| self.client.get_payment_details(r)).await;
+            if let Ok(GetPaymentDetailsResponse { payment: Some(record), .. }) = answer {
+                set_record(&mut env, record);
+                return convert_event(env);
+            }
+        }
+        tracing::warn!(payment_id = %id, "ldk-server has no record of the payment of an event");
+        Some(event_without_record(env))
+    }
+
+    /// Node info subset (used by health checks). Fails when ldk-server speaks another
+    /// version of the API than this client.
     pub async fn node_info(&self) -> BackendResult<NodeInfo> {
         let resp =
             call(UNARY_TIMEOUT, GetNodeInfoRequest::default(), |r| self.client.get_node_info(r))
-                .await?;
+                .await
+                .map_err(other_api)?;
         let best = resp.current_best_block.clone().unwrap_or_default();
         let network = match resp.network() {
             t::Network::Bitcoin => Network::Bitcoin,
@@ -377,6 +433,8 @@ fn convert_event(env: EventEnvelope) -> Option<LnEvent> {
         E::PaymentForwarded(_) => LnEvent::PaymentForwarded,
         E::ChannelStateChanged(e) => LnEvent::ChannelStateChanged {
             state: format!("{:?}", e.state()),
+            open_failed: e.state() == ChannelState::Closed
+                && e.reason.as_ref().is_some_and(is_open_failure),
             reason: e.reason.clone().map(|r| r.message).filter(|m| !m.trim().is_empty()),
             funding_txid: e.funding_txo.as_deref().and_then(outpoint_txid),
             user_channel_id: Some(e.user_channel_id).filter(|u| !u.is_empty()),
@@ -389,6 +447,85 @@ fn convert_event(env: EventEnvelope) -> Option<LnEvent> {
         },
         _ => return None,
     })
+}
+
+/// Whether a channel closed for a reason that only exists before it is funded.
+fn is_open_failure(reason: &ChannelStateChangeReason) -> bool {
+    use ChannelStateChangeReasonKind as K;
+    matches!(
+        reason.kind(),
+        K::FundingTimedOut
+            | K::DisconnectedPeer
+            | K::CounterpartyCoopClosedUnfundedChannel
+            | K::LocallyCoopClosedUnfundedChannel
+            | K::FundingBatchClosure
+    )
+}
+
+/// The id of the payment an event is about, when ldk-server sent the event without the
+/// payment's record (it could not read it).
+fn payment_without_record(env: &EventEnvelope) -> Option<&str> {
+    use event_envelope::Event as E;
+    let (id, record) = match env.event.as_ref()? {
+        E::PaymentReceived(e) => (&e.payment_id, &e.payment),
+        E::PaymentSuccessful(e) => (&e.payment_id, &e.payment),
+        E::PaymentFailed(e) => (&e.payment_id, &e.payment),
+        E::PaymentClaimable(e) => (&e.payment_id, &e.payment),
+        _ => return None,
+    };
+    record.is_none().then_some(id.as_str())
+}
+
+fn set_record(env: &mut EventEnvelope, record: t::Payment) {
+    use event_envelope::Event as E;
+    match env.event.as_mut() {
+        Some(E::PaymentReceived(e)) => e.payment = Some(record),
+        Some(E::PaymentSuccessful(e)) => e.payment = Some(record),
+        Some(E::PaymentFailed(e)) => e.payment = Some(record),
+        Some(E::PaymentClaimable(e)) => e.payment = Some(record),
+        _ => {}
+    }
+}
+
+/// What to make of a payment event whose record cannot be had. A sent payment that
+/// succeeded is settled from the event itself: without a record, reconciling would take the
+/// payment for unknown and give its amount back. The other events do not say enough (which
+/// invoice or offer was paid, which attempt failed), so the wallet reconciles.
+fn event_without_record(env: EventEnvelope) -> LnEvent {
+    let Some(event_envelope::Event::PaymentSuccessful(e)) = env.event else {
+        return LnEvent::StreamConnected;
+    };
+    let preimage = e.payment_preimage;
+    // ldk-node uses the payment hash as the id of a BOLT11 payment, a random id for BOLT12.
+    let kind = if e.payment_id == e.payment_hash {
+        LnPaymentKind::Bolt11 {
+            payment_hash: e.payment_hash,
+            preimage: preimage.clone(),
+            payment_secret: None,
+        }
+    } else {
+        LnPaymentKind::Bolt12Offer {
+            payment_hash: Some(e.payment_hash).filter(|h| !h.is_empty()),
+            preimage: preimage.clone(),
+            offer_id: String::new(),
+            payer_note: None,
+            quantity: None,
+            lsp_fee_msat: None,
+        }
+    };
+    LnEvent::PaymentSuccessful {
+        payment: LnPayment {
+            id: e.payment_id,
+            kind,
+            direction: Direction::Outbound,
+            status: LnStatus::Succeeded,
+            amount_msat: None,
+            fee_msat: e.fee_paid_msat,
+            updated_at: 0,
+        },
+        preimage,
+        bolt12_invoice: e.bolt12_invoice,
+    }
 }
 
 /// The txid of an outpoint `txid:vout`.
@@ -408,12 +545,10 @@ fn description(d: InvoiceDescription) -> t::Bolt11InvoiceDescription {
 }
 
 fn route_params(max_fee_msat: Option<u64>) -> Option<t::RouteParametersConfig> {
+    // The limits left out keep LDK's defaults.
     max_fee_msat.map(|fee| t::RouteParametersConfig {
         max_total_routing_fee_msat: Some(fee),
-        max_total_cltv_expiry_delta: ldk_server_client::DEFAULT_MAX_TOTAL_CLTV_EXPIRY_DELTA,
-        max_path_count: ldk_server_client::DEFAULT_MAX_PATH_COUNT,
-        max_channel_saturation_power_of_half:
-            ldk_server_client::DEFAULT_MAX_CHANNEL_SATURATION_POWER_OF_HALF,
+        ..Default::default()
     })
 }
 
@@ -1073,6 +1208,8 @@ impl LightningBackend for LdkServerBackend {
 mod tests {
     use std::sync::atomic::{AtomicU32, Ordering};
 
+    use ldk_server_client::ldk_server_grpc::events;
+
     use super::*;
 
     /// Calls a server that fails with `error` the first `failures` times. Returns the result
@@ -1127,6 +1264,113 @@ mod tests {
             assert!(r.is_err(), "{message}");
             assert_eq!(seen, 1, "{message}");
         }
+    }
+
+    fn event(event: event_envelope::Event) -> EventEnvelope {
+        EventEnvelope { event: Some(event) }
+    }
+
+    fn closed(kind: ChannelStateChangeReasonKind) -> (String, bool) {
+        let ev = convert_event(event(event_envelope::Event::ChannelStateChanged(
+            events::ChannelStateChanged {
+                state: ChannelState::Closed.into(),
+                reason: Some(ChannelStateChangeReason { kind: kind.into(), ..Default::default() }),
+                ..Default::default()
+            },
+        )));
+        match ev {
+            Some(LnEvent::ChannelStateChanged { state, open_failed, .. }) => (state, open_failed),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// ldk-server says `Closed` either way: only the reason tells a failed opening from the
+    /// end of a channel that worked.
+    #[test]
+    fn tells_a_failed_opening_from_a_closed_channel() {
+        use ChannelStateChangeReasonKind as K;
+        for kind in [
+            K::FundingTimedOut,
+            K::DisconnectedPeer,
+            K::CounterpartyCoopClosedUnfundedChannel,
+            K::LocallyCoopClosedUnfundedChannel,
+            K::FundingBatchClosure,
+        ] {
+            assert_eq!(closed(kind), ("Closed".into(), true), "{kind:?}");
+        }
+        for kind in [
+            K::Unspecified,
+            K::CounterpartyForceClosed,
+            K::HolderForceClosed,
+            K::CounterpartyInitiatedCooperativeClosure,
+            K::LocallyInitiatedCooperativeClosure,
+            K::CommitmentTxConfirmed,
+            K::ProcessingError,
+            K::HtlcsTimedOut,
+        ] {
+            assert_eq!(closed(kind), ("Closed".into(), false), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn a_sent_payment_settles_without_its_record() {
+        let success = |id: &str| {
+            event(event_envelope::Event::PaymentSuccessful(events::PaymentSuccessful {
+                payment_id: id.into(),
+                payment_hash: "aa".repeat(32),
+                payment_preimage: Some("bb".repeat(32)),
+                fee_paid_msat: Some(1_500),
+                ..Default::default()
+            }))
+        };
+        for id in ["aa".repeat(32), "cc".repeat(32)] {
+            let env = success(&id);
+            assert_eq!(payment_without_record(&env), Some(id.as_str()));
+            let LnEvent::PaymentSuccessful { payment, .. } = event_without_record(env) else {
+                panic!("not a success")
+            };
+            assert_eq!(payment.id, id);
+            assert_eq!(payment.direction, Direction::Outbound);
+            assert_eq!(payment.status, LnStatus::Succeeded);
+            assert_eq!(payment.fee_msat, Some(1_500));
+            assert_eq!(payment.kind.payment_hash(), Some("aa".repeat(32).as_str()));
+            assert_eq!(payment.kind.preimage(), Some("bb".repeat(32).as_str()));
+            let bolt11 = matches!(payment.kind, LnPaymentKind::Bolt11 { .. });
+            assert_eq!(bolt11, id == "aa".repeat(32));
+        }
+    }
+
+    #[test]
+    fn other_events_without_a_record_ask_for_a_reconcile() {
+        use event_envelope::Event as E;
+        for e in [
+            E::PaymentReceived(Default::default()),
+            E::PaymentFailed(Default::default()),
+            E::PaymentClaimable(Default::default()),
+        ] {
+            let mut env = event(e);
+            assert!(payment_without_record(&env).is_some());
+            assert_eq!(event_without_record(env.clone()), LnEvent::StreamConnected);
+            set_record(&mut env, t::Payment::default());
+            assert!(payment_without_record(&env).is_none());
+        }
+        let channel = event(E::ChannelStateChanged(Default::default()));
+        assert!(payment_without_record(&channel).is_none());
+    }
+
+    /// What reading the node info of an ldk-server from before the renumbering gives: its
+    /// best block, always sent, is where this client expects a timestamp.
+    #[test]
+    fn refuses_an_ldk_server_with_the_older_api() {
+        let e = other_api(BackendError::Unavailable(
+            "Failed to decode gRPC response: failed to decode Protobuf message: \
+             GetNodeInfoResponse.latest_lightning_wallet_sync_timestamp: invalid wire type: \
+             LengthDelimited (expected Varint)"
+                .into(),
+        ));
+        assert!(matches!(e, BackendError::Unsupported(_)));
+        let e = other_api(BackendError::Unavailable("connection refused".into()));
+        assert!(matches!(e, BackendError::Unavailable(_)));
     }
 
     #[test]
