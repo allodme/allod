@@ -153,7 +153,9 @@ watch() {
   before=$(cksum <"$SELF")
   while :; do
     # Without an answer from Docker nothing here is true: Allod then offers no update.
-    if docker version >/dev/null 2>&1; then
+    # Not `docker version`: rootless Docker before 29.9.0 leaks a connection to RootlessKit
+    # on each such call, which at this pace fills gigabytes of memory in a few days.
+    if docker ps -q >/dev/null 2>&1; then
       [ -n "$job" ] || job=$(mine '{{index .Config.Labels "com.docker.compose.project"}}')-update
       tick
       touch "$STATUS/alive"

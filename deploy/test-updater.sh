@@ -15,7 +15,8 @@ cat >"$T/bin/docker" <<'FAKE'
 echo "$*" >>"$T/calls"
 job="$T/job"
 case "$1 $2" in
-  'version '*) [ ! -e "$T/no-docker" ] ;;
+  'version '*) : >"$T/asked-version" ;;
+  'ps -q') [ ! -e "$T/no-docker" ] ;;
   'inspect -f')
     case $3 in
       *State.Status*) [ -e "$job" ] || exit 1
@@ -158,6 +159,9 @@ echo 0 >"$T/job.exit"; until_state 'done'
 ask 0.9.1; until_state working
 for _ in $(seq 50); do [ ! -e "$T/job" ] || break; sleep 0.1; done
 rm "$T/job"; until_state failed
+
+# Each `docker version` leaks a connection in rootless Docker before 29.9.0.
+[ ! -e "$T/asked-version" ] || fail "polls Docker with docker version"
 
 # Without Docker it does not say that it can update.
 : >"$T/no-docker"; sleep 0.4; rm "$T/status/alive"; sleep 0.4
