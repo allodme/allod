@@ -18,6 +18,7 @@ The app shows the notes as plain text: short one-line bullets, no headings.
 - Fix: Transactions shows new payments again when entries are large, and pulling down always reloads
 - Fix: Transactions no longer errors on a repeated entry
 - Fix: sheets and dialogs stay hidden while the app is locked
+- ₿names signed only with outdated SHA-1 keys are no longer trusted
 - Fix: "Download and install" reacts at once, and only once
 - Pay stays at the bottom, and a typed address is kept after an error
 - "Copied" shows when you copy, and the screen stays on while Receive waits
