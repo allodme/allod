@@ -7,6 +7,23 @@ release (`scripts/publish-nostr.sh`), the GitHub release and umbrelOS: `releaseN
 `just release-notes <version>`, which lists the commits since the last release to edit.
 The Android app has its own versions and changes: `android/CHANGELOG.md`.
 
+## 0.8.5
+
+- Your own Bitcoin Core node is tested before it is saved, and Settings says why one does
+  not work
+- Network map checks channels against the Bitcoin node chosen in Settings, and now works
+  with nodes such as rbitcoin
+- Fix: canceling an unpaid hold invoice completes once it expires, instead of never
+- Fix: apps (NWC) get their transaction list even when its entries are large
+- Names that cannot be paid because their DNSSEC is broken are no longer called live, and
+  BIP-353 offers nobody can reach any more are replaced
+- Fix: the `updates` service no longer makes rootless Docker use up memory over days
+- Fix: Archipelago can use a Bitcoin node with an RPC token
+- Settings marks the version while a newer one is available
+- Lightning node moves to the API of ldk-server's first release; if you run your own
+  ldk-server, update it too (commit 3dd35e8 or later)
+- This update restarts the Lightning node
+
 ## 0.8.4
 
 - Your own Bitcoin Core node can use an RPC token instead of user and password (for nodes
