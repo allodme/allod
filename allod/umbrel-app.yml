@@ -4,7 +4,7 @@ storage:
   dataRoot: data
 category: bitcoin
 name: Allod
-version: "0.8.4"
+version: "0.8.5"
 tagline: Lightning wallet service with Nostr Wallet Connect and sub-wallets
 icon: https://raw.githubusercontent.com/frnandu/allod/master/web/public/favicon.svg
 description: >-
@@ -24,14 +24,27 @@ description: >-
   creates your node and its 12-word recovery phrase. Write the phrase down: it restores
   on-chain funds only. Lightning channel state is not in the phrase.
 releaseNotes: >-
-  - Your own Bitcoin Core node can use an RPC token instead of user and password (for nodes
-    such as rbitcoin)
+  - Your own Bitcoin Core node is tested before it is saved, and Settings says why one does
+    not work
 
-  - Node page shows fee estimates from your Esplora server
+  - Network map checks channels against the Bitcoin node chosen in Settings, and now works
+    with nodes such as rbitcoin
 
-  - Updating from the web UI on Docker Compose shows how far it is, from the next update on
+  - Fix: canceling an unpaid hold invoice completes once it expires, instead of never
 
-  - "What's new" and the changelog offer a donation to Allod (mainnet only)
+  - Fix: apps (NWC) get their transaction list even when its entries are large
+
+  - Names that cannot be paid because their DNSSEC is broken are no longer called live, and
+    BIP-353 offers nobody can reach any more are replaced
+
+  - Fix: the `updates` service no longer makes rootless Docker use up memory over days
+
+  - Fix: Archipelago can use a Bitcoin node with an RPC token
+
+  - Settings marks the version while a newer one is available
+
+  - Lightning node moves to the API of ldk-server's first release; if you run your own
+    ldk-server, update it too (commit 3dd35e8 or later)
 
   - This update restarts the Lightning node
 
