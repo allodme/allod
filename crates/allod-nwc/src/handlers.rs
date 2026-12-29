@@ -196,6 +196,7 @@ async fn pay_invoice_inner(app: &App, wallet: &Wallet, params: &Value) -> Handle
     if amount.is_some_and(|a| a > i64::MAX as u64) {
         return Err(bad("amount is too large"));
     }
+    let max_fee = max_fee(params)?;
     let tx = wallet
         .pay(PayRequest {
             app_id: Some(app.id),
@@ -203,7 +204,7 @@ async fn pay_invoice_inner(app: &App, wallet: &Wallet, params: &Value) -> Handle
             prism_attempt: None,
             payment: invoice.trim().to_string(),
             amount_msat: amount,
-            max_fee_msat: None,
+            max_fee_msat: max_fee,
             payer_note: None,
             metadata: metadata(params)?,
         })
@@ -214,13 +215,33 @@ async fn pay_invoice_inner(app: &App, wallet: &Wallet, params: &Value) -> Handle
         "SETTLED" => {
             Ok(json!({"preimage": tx.preimage.unwrap_or_default(), "fees_paid": tx.fee_msat}))
         }
-        "FAILED" => Err(NwcError::new(
-            Code::PaymentFailed,
-            tx.failure_reason.unwrap_or_else(|| "payment failed".into()),
-        )),
+        "FAILED" => Err(payment_failed(tx.failure_reason, max_fee)),
         other => {
             Err(NwcError::new(Code::Other, format!("payment is still {}", other.to_lowercase())))
         }
+    }
+}
+
+/// The caller's cap on routing fees, in msat.
+fn max_fee(params: &Value) -> Result<Option<u64>, NwcError> {
+    let max_fee = opt_u64(params, "max_fee")?;
+    // Trust-boundary check (C-1): the ledger stores signed 64-bit msat.
+    if max_fee.is_some_and(|m| m > i64::MAX as u64) {
+        return Err(bad("max_fee is too large"));
+    }
+    Ok(max_fee)
+}
+
+/// LDK searches routes within `max_total_routing_fee_msat`; with a cap, finding no route
+/// means none fit the budget, and nothing was sent.
+fn payment_failed(reason: Option<String>, max_fee: Option<u64>) -> NwcError {
+    let reason = reason.unwrap_or_else(|| "payment failed".into());
+    match max_fee {
+        Some(max_fee) if reason.contains("RouteNotFound") => NwcError::new(
+            Code::FeeLimitExceeded,
+            format!("no route within max_fee ({max_fee} msat)"),
+        ),
+        _ => NwcError::new(Code::PaymentFailed, reason),
     }
 }
 
@@ -656,15 +677,12 @@ async fn pay_inner(app: &App, wallet: &Wallet, params: &Value) -> HandlerResult 
     if note.as_ref().is_some_and(|n| n.len() > 512) {
         return Err(bad("payer_note is limited to 512 characters"));
     }
-    let max_fee = opt_u64(params, "max_fee")?;
+    let max_fee = max_fee(params)?;
     let amount = opt_u64(params, "amount")?;
     // Trust-boundary check (C-1): the ledger stores signed 64-bit msat, so reject values
     // that cannot be represented before they reach the wallet.
     if amount.is_some_and(|a| a > i64::MAX as u64) {
         return Err(bad("amount is too large"));
-    }
-    if max_fee.is_some_and(|m| m > i64::MAX as u64) {
-        return Err(bad("max_fee is too large"));
     }
     let tx = wallet
         .pay(PayRequest {
@@ -681,16 +699,7 @@ async fn pay_inner(app: &App, wallet: &Wallet, params: &Value) -> HandlerResult 
         .map_err(nwc_error_from)?;
     let tx = wait_final(wallet, tx).await?;
     if tx.state == "FAILED" {
-        let reason = tx.failure_reason.unwrap_or_else(|| "payment failed".into());
-        // LDK searches routes within `max_total_routing_fee_msat`; with a cap, finding no
-        // route means none fit the budget, and nothing was sent (NWC-321).
-        if max_fee.is_some() && reason.contains("RouteNotFound") {
-            return Err(NwcError::new(
-                Code::FeeLimitExceeded,
-                format!("no route within max_fee ({} msat)", max_fee.unwrap_or_default()),
-            ));
-        }
-        return Err(NwcError::new(Code::PaymentFailed, reason));
+        return Err(payment_failed(tx.failure_reason, max_fee));
     }
     let mut v = json!({
         "transaction_id": tx.public_id,

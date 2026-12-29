@@ -380,6 +380,34 @@ async fn pay_fee_limit() {
     assert_eq!(h.wallet.allocation().await.unwrap().pending_out_msat, 0);
 }
 
+// `max_fee` on pay_invoice (proposed for NIP-47, nips#2444) works as on `pay`.
+#[tokio::test]
+async fn pay_invoice_fee_limit() {
+    let h = harness().await;
+    let (c, _) = h.connect(&["pay_invoice"], None, false).await;
+    *h.node.send.lock().unwrap() = SendBehaviour::Succeed { fee_msat: 700 };
+    let r = c.call("pay_invoice", json!({"invoice": inv(Some(5_000), 60), "max_fee": 900})).await;
+    assert_eq!(r["result"]["fees_paid"], 700, "{r}");
+    assert_eq!(*h.node.last_max_fee.lock().unwrap(), Some(900));
+    // Without a cap, Allod's own fee reserve is the limit.
+    let r = c.call("pay_invoice", json!({"invoice": inv(Some(5_000), 61)})).await;
+    assert_eq!(r["result"]["fees_paid"], 700, "{r}");
+    assert_eq!(*h.node.last_max_fee.lock().unwrap(), Some(10_000));
+
+    *h.node.send.lock().unwrap() = SendBehaviour::Fail;
+    let r = c.call("pay_invoice", json!({"invoice": inv(Some(5_000), 62), "max_fee": 0})).await;
+    assert_eq!(r["error"]["code"], "FEE_LIMIT_EXCEEDED", "{r}");
+    assert_eq!(*h.node.last_max_fee.lock().unwrap(), Some(0));
+    let r = c.call("pay_invoice", json!({"invoice": inv(Some(5_000), 63)})).await;
+    assert_eq!(r["error"]["code"], "PAYMENT_FAILED", "{r}");
+    let r =
+        c.call("pay_invoice", json!({"invoice": inv(Some(5_000), 64), "max_fee": u64::MAX})).await;
+    assert_eq!(r["error"]["code"], "BAD_REQUEST", "{r}");
+    // A failed or refused attempt leaves no money reserved.
+    assert!(h.wallet.ledger_check().await.unwrap().is_empty());
+    assert_eq!(h.wallet.allocation().await.unwrap().pending_out_msat, 0);
+}
+
 // TestHandlePayEvent_Bolt12WrongNetwork, TestHandlePayEvent_Bolt12Expired
 #[tokio::test]
 async fn pay_bolt12_network_and_expiry() {
