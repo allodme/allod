@@ -6,7 +6,7 @@ category: bitcoin
 name: Allod
 version: "0.8.5"
 tagline: Lightning wallet service with Nostr Wallet Connect and sub-wallets
-icon: https://raw.githubusercontent.com/frnandu/allod/master/web/public/favicon.svg
+icon: https://raw.githubusercontent.com/allodme/allod/master/web/public/favicon.svg
 description: >-
   Allod runs your own Lightning node (ldk-server) and turns it into a wallet service:
   full Nostr Wallet Connect (NIP-47 and its extensions, BOLT12 included), isolated
@@ -56,11 +56,11 @@ support: https://gitworkshop.dev/npub1md8jahxf2u9fh2mlufaa3kjhshn96wm8eqyck7y99f
 
 port: 8029
 gallery:
-  - https://raw.githubusercontent.com/frnandu/allod/master/allod/gallery/1.jpg
-  - https://raw.githubusercontent.com/frnandu/allod/master/allod/gallery/2.jpg
-  - https://raw.githubusercontent.com/frnandu/allod/master/allod/gallery/3.jpg
-  - https://raw.githubusercontent.com/frnandu/allod/master/allod/gallery/4.jpg
-  - https://raw.githubusercontent.com/frnandu/allod/master/allod/gallery/5.jpg
+  - https://raw.githubusercontent.com/allodme/allod/master/allod/gallery/1.jpg
+  - https://raw.githubusercontent.com/allodme/allod/master/allod/gallery/2.jpg
+  - https://raw.githubusercontent.com/allodme/allod/master/allod/gallery/3.jpg
+  - https://raw.githubusercontent.com/allodme/allod/master/allod/gallery/4.jpg
+  - https://raw.githubusercontent.com/allodme/allod/master/allod/gallery/5.jpg
 path: ""
 
 defaultUsername: ""

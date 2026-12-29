@@ -23,7 +23,7 @@ where CI and the release workflow run. Older clones may still call them `nostr` 
      is not "failed". Fetch, find the new head, and wait for its run instead.
    - `deny` can fail with no change of ours: a crate yanked on crates.io, or a new RustSec
      advisory. Local `cargo deny check` may still pass on a stale index. Read the job log
-     (`gh api repos/frnandu/allod/actions/jobs/<id>/logs`, it works while the run is still
+     (`gh api repos/allodme/allod/actions/jobs/<id>/logs`, it works while the run is still
      going; `gh run view --log` does not), then `cargo update -p <crate>`.
    - Dependabot PRs touching `.github/workflows` need a look before merging:
      `dtolnay/rust-toolchain@<ref>` installs Rust `<ref>`, so a "bump" to a newer tag asks
@@ -95,7 +95,7 @@ umbrelOS offers an update only when `version` in `allod/umbrel-app.yml` changes.
 
 ## 4. StartOS package
 
-The StartOS package is its own repository, `github.com/frnandu/allod-startos` (checked out
+The StartOS package is its own repository, `github.com/allodme/allod-startos` (checked out
 in a StartOS packaging workspace, made with `start-cli s9pk init-workspace`, whose
 `.startos/build.key.pem` is the Allod developer key). Its `UPDATING.md` has the details.
 allod.me's StartOS steps link to its latest GitHub release, so every server release gets
@@ -116,7 +116,7 @@ one. (`packaging/startos` in this repository is an older copy: do not release fr
    ```sh
    sha256sum allod_x86_64.s9pk allod_aarch64.s9pk > SHA256SUMS
    git tag vX.Y.Z && git push origin master vX.Y.Z
-   gh release create vX.Y.Z -R frnandu/allod-startos --title "Allod X.Y.Z" \
+   gh release create vX.Y.Z -R allodme/allod-startos --title "Allod X.Y.Z" \
      --notes-file <notes> allod_x86_64.s9pk allod_aarch64.s9pk SHA256SUMS
    ```
 

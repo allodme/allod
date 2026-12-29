@@ -428,13 +428,13 @@ The UI listens on `127.0.0.1:8029`. Reach it through an SSH tunnel, the `tor` pr
 
 ### 3. umbrelOS
 
-Add `https://github.com/frnandu/allod` as a community app store, then install Allod. The app
+Add `https://github.com/allodme/allod` as a community app store, then install Allod. The app
 uses Umbrel's Bitcoin Node when installed (its own pruned node otherwise) and opens the wizard
 through `app_proxy` with no setup link. See `docs/umbrel.md`.
 
 ### 4. StartOS
 
-The package is its own repository, `github.com/frnandu/allod-startos`: a signed `.s9pk`
+The package is its own repository, `github.com/allodme/allod-startos`: a signed `.s9pk`
 per architecture on its GitHub releases, sideloaded (allod.me's StartOS steps). Each server
 release updates it (`docs/releasing.md`, step 4). `packaging/startos` here is an older copy.
 

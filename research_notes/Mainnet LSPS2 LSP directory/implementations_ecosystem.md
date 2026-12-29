@@ -71,7 +71,7 @@ The only public mainnet LSPS2 LSP confirmed by its operator and by independent c
 - Independent mainnet clients using Megalith LSPS2:
   - Winnow PR #203 (merged 2026-10-01) makes "Megalith's LSPS2 node ('Megalith Instant')" the default for new mainnet wallets. Its live terms: 3,514 sats or 1.4%, 3,515 sats–16M sats, channel kept ≥13,140 blocks, `client_trusts_lsp: true`. It also states "Olympus doesn't offer LSPS2." — [winnowwallet/winnow PR #203](https://github.com/winnowwallet/winnow/pull/203)
   - zinqq: "First mainnet JIT receive through Megalith" succeeded after a fix. Megalith quotes carry "~10–15 minutes" of `valid_until`, so invoices must be clamped to it. — [ConorOkus/zinqq solution doc](https://github.com/ConorOkus/zinqq/blob/main/docs/solutions/integration-issues/lsps2-jit-invoice-expiry-quote-valid-until-clamp.md)
-  - allod PR #5 reports a Megalith failure: it "opened a 0-conf channel, never sent funding_created, dropped the connection ~96s later and failed the payment with temporary_channel_failure". — [frnandu/allod PR #5](https://github.com/frnandu/allod/pull/5) (search-result summary)
+  - allod PR #5 reports a Megalith failure: it "opened a 0-conf channel, never sent funding_created, dropped the connection ~96s later and failed the payment with temporary_channel_failure". — [allodme/allod PR #5](https://github.com/allodme/allod/pull/5) (search-result summary)
 
 **Private / self-run mainnet LSPS2 services (not public)**
 - ldk-node issue #1129 documents a mainnet ldk-node LSPS2 service (2026-10-07) with a 400,000-sat announced channel to ACINQ, serving an orange-sdk client. No pubkey is given. — [ldk-node #1129](https://github.com/lightningdevkit/ldk-node/issues/1129)

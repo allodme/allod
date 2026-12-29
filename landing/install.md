@@ -259,11 +259,11 @@ the server: tell them to open Backup in the wallet and write it down.
 There is nothing to run on these: walk the person through the steps.
 
 - **umbrelOS**: App Store → `…` menu → Community App Stores → add
-  `https://github.com/frnandu/allod` → open the Allod store → Install. The setup wizard
+  `https://github.com/allodme/allod` → open the Allod store → Install. The setup wizard
   opens from the app's tile, with no link. It uses Umbrel's Bitcoin Node app when it is
   installed.
 - **StartOS 0.4**: download `allod_x86_64.s9pk` or `allod_aarch64.s9pk` and `SHA256SUMS`
-  from https://github.com/frnandu/allod-startos/releases/latest, check with
+  from https://github.com/allodme/allod-startos/releases/latest, check with
   `sha256sum -c --ignore-missing SHA256SUMS`, then Sideload it. Install StartOS's Bitcoin
   Core first if Allod should use it. Start Allod and run the Open setup task.
 - **Archipelago**: start the Bitcoin Knots or Core app first if Allod should use it, then

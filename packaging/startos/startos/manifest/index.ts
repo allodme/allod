@@ -6,9 +6,9 @@ export const manifest = setupManifest({
   id: 'allod',
   title: 'Allod',
   license: 'MIT',
-  packageRepo: 'https://github.com/frnandu/allod/tree/master/packaging/startos',
-  upstreamRepo: 'https://github.com/frnandu/allod',
-  marketingUrl: 'https://github.com/frnandu/allod',
+  packageRepo: 'https://github.com/allodme/allod/tree/master/packaging/startos',
+  upstreamRepo: 'https://github.com/allodme/allod',
+  marketingUrl: 'https://github.com/allodme/allod',
   donationUrl: null,
   description: { short, long },
   // One volume, one subfolder per daemon (see utils.ts `dirs`).

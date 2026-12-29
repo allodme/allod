@@ -42,14 +42,14 @@ access to Docker, which amounts to root on the host; Allod itself gets none.
 ### umbrelOS
 
 1. App Store → `…` menu → **Community App Stores**.
-2. Add `https://github.com/frnandu/allod`, open the **Allod** store and click Install.
+2. Add `https://github.com/allodme/allod`, open the **Allod** store and click Install.
 3. Open Allod from its tile; no setup link needed. It uses Umbrel's Bitcoin Node if installed.
    See [docs/umbrel.md](docs/umbrel.md).
 
 ### StartOS 0.4
 
 1. Download `allod_x86_64.s9pk` or `allod_aarch64.s9pk` and `SHA256SUMS` from the
-   [latest release](https://github.com/frnandu/allod-startos/releases/latest), then run
+   [latest release](https://github.com/allodme/allod-startos/releases/latest), then run
    `sha256sum -c --ignore-missing SHA256SUMS`.
 2. To use StartOS's Bitcoin Core, install and start it first (if pruned, turn off its block
    filter index).
@@ -67,7 +67,7 @@ access to Docker, which amounts to root on the host; Allod itself gets none.
 PC or Raspberry Pi 4/5, with a separate blank SSD for the data (50 GB recommended).
 
 1. Download `allod-amd64.iso` or `allod-rpi-arm64.img.xz` and `SHA256SUMS-appliance` from the
-   [latest release](https://github.com/frnandu/allod/releases/latest) and check them with
+   [latest release](https://github.com/allodme/allod/releases/latest) and check them with
    `sha256sum -c --ignore-missing SHA256SUMS-appliance`.
 2. Write it to a USB stick or SD card (balenaEtcher, Raspberry Pi Imager or `dd`).
 3. Boot with the data disk attached, then use the screen's kiosk or browse to

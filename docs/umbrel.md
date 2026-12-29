@@ -7,7 +7,7 @@ only looks for `<app-id>/umbrel-app.yml` one level below the root.
 ## Install
 
 1. In umbrelOS, open App Store, then the `...` menu, then Community App Stores.
-2. Add `https://github.com/frnandu/allod` and open the "Allod" store.
+2. Add `https://github.com/allodme/allod` and open the "Allod" store.
 3. Install Allod.
 
 Open Allod from its umbrelOS tile. umbrelOS signs the user in before forwarding the
@@ -86,7 +86,7 @@ path would need a router forward to a host port 443, which the package does not 
 
 ## Test on a umbrelOS VM
 
-1. Add `https://github.com/frnandu/allod` as a community app store (see Install). The
+1. Add `https://github.com/allodme/allod` as a community app store (see Install). The
    store follows `master`, so push package changes before testing them.
 
 2. Iterate. Bump `version`, push, then refresh the store (or wait up to 5 minutes for
